@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en" data-theme="nebula">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Orbital Foundry</title>
+<meta name="description" content="Orbital Foundry - a low-poly incremental space-mining game. Strip-mine a tiny planet, launch rockets across the solar system, wrap the Sun in a Dyson Sphere and reach for the stars.">
+<meta name="theme-color" content="#05070d">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,4 26.4,10 26.4,22 16,28 5.6,22 5.6,10' fill='%232f6fd0'/%3E%3Cpolygon points='5.6,10 16,16 5.6,22' fill='%233ddc4a'/%3E%3Cpolygon points='26.4,10 26.4,22 16,16' fill='%236ee86a'/%3E%3Cpolygon points='16,4 26.4,10 16,16' fill='%234a8ae6'/%3E%3Cpath d='M2.5 21c4 3 23-3.5 27-9' stroke='%23ffcf4a' stroke-width='2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700;800&display=swap">
+<link rel="stylesheet" href="style.css">
+<script>
+  // error capture before the module loads (read by dev/shot.py --dom via #errlog)
+  window.__errs = [];
+  addEventListener('error', (e) => { __errs.push(String(e.message || e)); const el = document.getElementById('errlog'); if (el) el.textContent = __errs.join('\n'); });
+  addEventListener('unhandledrejection', (e) => { __errs.push('rejection: ' + (e.reason && e.reason.message || e.reason)); });
+  // apply the saved theme before first paint
+  try { const s = JSON.parse(localStorage.getItem('orbital-foundry-settings') || '{}'); if (s.theme) document.documentElement.dataset.theme = s.theme; } catch (e) { /* ignore */ }
+</script>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="scene"></div>
+<div id="popups" aria-hidden="true"></div>
+<div id="hud"></div>
+<div id="loader">
+  <div class="ld-inner">
+    <svg class="ld-logo" viewBox="0 0 32 32" aria-hidden="true">
+      <polygon points="16,4 26.4,10 26.4,22 16,28 5.6,22 5.6,10" fill="#2f6fd0"/>
+      <polygon points="16,4 26.4,10 16,16" fill="#4a8ae6"/>
+      <polygon points="5.6,10 16,4 16,16" fill="#3a7ee0"/>
+      <polygon points="5.6,10 16,16 5.6,22" fill="#3ddc4a"/>
+      <polygon points="26.4,10 26.4,22 16,16" fill="#6ee86a"/>
+      <polygon points="16,16 26.4,22 16,28" fill="#2a5fb8"/>
+      <polygon points="5.6,22 16,16 16,28" fill="#2fbf45"/>
+      <path d="M2.5 21c4 3 23-3.5 27-9" stroke="#ffcf4a" stroke-width="1.6" fill="none" stroke-linecap="round"/>
+    </svg>
+    <div class="ld-title">ORBITAL FOUNDRY</div>
+    <div class="ld-bar"><span></span></div>
+    <div class="ld-text" id="ldText">Loading Orbital Foundry...</div>
+  </div>
+</div>
+<noscript><div class="noscript">Orbital Foundry needs JavaScript and WebGL.</div></noscript>
+<pre id="testout" hidden></pre>
+<pre id="errlog" hidden></pre>
+<script>
+  // random splash lines while the module and Three.js download
+  window.__splash = ['Calibrating the pick rigs...', 'Polishing a very small planet...', 'Teaching the drills which way is down...',
+    'Counting every gem twice...', 'Asking the Moon to hold still...', 'Fuelling optimism (and rockets)...', 'Folding solar arrays neatly...',
+    'Negotiating with the asteroid belt...', 'Warming up the magma dynamos...', 'Untangling orbital rings...', 'Feeding the lab interns...',
+    'Bolting fins onto the starship...', 'Dusting off the Relic Station...', 'Asking Helios Command for directions...', 'Bottling a little antimatter...',
+    'Stacking silos to the sky...', 'Checking the weather on Venus (acidic)...', 'Laying out Dyson segments...', 'Charting the nearby stars...',
+    'Bouncing machines into place...', 'Something between the stars is listening...', 'Rounding planets to the nearest polygon...',
+    'Sharpening the low-poly edges...', 'Spinning up the centrifuges...', 'Tuning the radar dishes...', 'Printing meteorites from scratch...',
+    'Loading one very large sun...', 'Inflating helium balloons over Saturn...', 'Plotting a course past Pluto...', 'Hammering out the flat shading...',
+    'Assembling the foundry, one bolt at a time...', 'Waking the night shift...'];
+  (function () {
+    const el = document.getElementById('ldText'); const L = window.__splash;
+    const next = () => { if (!el.isConnected) return; el.textContent = L[Math.floor(Math.random() * L.length)]; el.style.animation = 'none'; void el.offsetWidth; el.style.animation = ''; };
+    next(); const id = setInterval(() => { if (!el.isConnected) clearInterval(id); else next(); }, 1400);
+  })();
+</script>
+<script type="module" src="game.js"></script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+dev/sandbox/
+dev/shots/.chrome-profile-*/
+dev/shots/int/
+__pycache__/
+
+dev/
