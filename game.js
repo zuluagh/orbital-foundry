@@ -10609,6 +10609,171 @@ const Interstellar = (() => {
   return I;
 })();
 
+// ===== 28_admin (part) =====
+// =====================================================================
+// SPACE FOUNDRY - 28_admin.js : owner-only Admin panel.
+// Unlocks only in Microsoft Edge on a browser that holds the admin key. The key itself is never in
+// this file: only its SHA-256 fingerprint. One-time setup: open the game with #admin=<key> in Edge.
+// =====================================================================
+const Admin = (() => {
+  const HASH = 'cd2707ab436b97081f3d2a3c5b5a0a49b22e16bad1507b9b5228a1dcf7404275';
+  const LS_KEY = 'space-foundry-admin';
+  const A = { enabled: false };
+  const isEdge = () => /\bEdg\//.test(navigator.userAgent);
+
+  async function sha256(s) {
+    if (!(window.crypto && crypto.subtle)) return '';
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function check() {
+    let key = null;
+    const m = /(?:^|[#&])admin=([^&]+)/.exec(location.hash);
+    if (m) {
+      key = decodeURIComponent(m[1]);
+      history.replaceState(null, '', location.pathname + location.search);   // strip the key from the address bar
+    }
+    if (!key) { try { key = localStorage.getItem(LS_KEY); } catch (e) { key = null; } }
+    if (!key || !isEdge()) return false;
+    if ((await sha256(key)) !== HASH) return false;
+    try { localStorage.setItem(LS_KEY, key); } catch (e) { /* ignore */ }
+    return true;
+  }
+
+  // ---- helpers
+  const after = (msg) => {
+    Economy.recompute();
+    for (const r of RES) G.res[r] = Math.min(G.res[r], G.cap[r]);
+    Economy.checkProgress();
+    Economy.checkAchievements();
+    Bus.emit('load', { admin: true });
+    if (msg) HUD.toast(msg, 'info');
+    setTimeout(() => HUD.openTab && HUD.openTab('admin'), 50);
+  };
+  const fill = (frac = 1) => { for (const r of RES) if (Economy.resVisible(r) || frac === 1) G.res[r] = G.cap[r] === Infinity ? Math.max(G.res[r], 1e12) : G.cap[r] * frac; };
+  const actions = {
+    fillAll() { Economy.recompute(); fill(1); after('All resources filled to cap'); },
+    storage5() { for (const r of RES) if (!RES_INFO[r].noStore) G.store[r] += 5; Economy.recompute(); fill(1); after('Storage +5 levels everywhere (x32)'); },
+    storage10() { for (const r of RES) if (!RES_INFO[r].noStore) G.store[r] += 10; Economy.recompute(); fill(1); after('Storage +10 levels everywhere (x1024)'); },
+    research() {
+      for (const t of TECH_ORDER) G.tech[t] = TECHS[t].repeat ? Math.max(G.tech[t] || 0, Math.min(10, Economy.techMax(t))) : 1;
+      for (const h in HELIOS) G.helios[h] = true;
+      after('All research unlocked');
+    },
+    explore() {
+      G.rocket = 1; G.count.pad = Math.max(G.count.pad, 1);
+      for (const p of PLACE_ORDER) G.places[p] = true;
+      after('Every destination explored');
+    },
+    monuments() { for (const m of MONUMENT_ORDER) G.monuments[m] = 2; after('All monuments active'); },
+    segments() { G.dyson.segments += 50; after('+50 Dyson segments'); },
+    ring() { G.dyson.rings++; after('+1 Dyson Ring'); },
+    swarm() { G.dyson.swarms++; after('+1 Dyson Swarm'); },
+    sphere() { G.dyson.spheres++; if (!G.victory) { G.victory = true; } after('+1 Dyson Sphere'); },
+    interstellar() {
+      const I = G.inter;
+      I.comms.breakthrough = 1; I.comms.radar += 10;
+      for (const k in STARSHIP_PARTS) I.parts[k] = STARSHIP_PARTS[k].need;
+      I.starship = true;
+      for (const c of SHIP_ORDER) { I.ships[c] += 5; I.active[c] += 5; }
+      after('Range +10 ly, starship ready, +5 of every warship');
+    },
+    stars() {
+      for (const id of STAR_ORDER) if (Economy.starVisible(id)) { const s = Economy.star(id); s.explored = true; s.spied = true; s.owned = true; }
+      after('Claimed every star in range');
+    },
+    dm10() { G.prestige.dm += 10; G.prestige.dmTotal += 10; after('+10 Dark Matter'); },
+    dm100() { G.prestige.dm += 100; G.prestige.dmTotal += 100; after('+100 Dark Matter'); },
+    warp(sec) {
+      Economy.silent = true;
+      let left = sec;
+      while (left > 0) { const s = Math.min(2, left); Economy.tick(s); left -= s; }
+      Economy.silent = false;
+      after('Time warp: ' + fmtTime(sec));
+    },
+  };
+
+  function giveMachines(id, n) {
+    if (!BUILDINGS[id] || !(n > 0)) return;
+    n = Math.min(Math.floor(n), Economy.maxOf(id) - G.count[id]);
+    if (n <= 0) return;
+    G.seen['b:' + id] = true;
+    if (n <= 8) {
+      for (let i = 0; i < n; i++) {
+        G.count[id]++;
+        Economy.recompute();
+        const b = BUILDINGS[id];
+        Bus.emit('built', { id, count: G.count[id], index: G.count[id] - 1, fam: b.fam, tier: b.tier, place: b.place });
+      }
+      Economy.checkProgress();
+      HUD.toast('+' + n + ' ' + BUILDINGS[id].name, 'info');
+    } else {
+      G.count[id] += n;
+      after('+' + n + ' ' + BUILDINGS[id].name);
+    }
+  }
+  function giveRes(r, amt) {
+    if (!RES_INFO[r] || !(amt > 0)) return;
+    G.seen['r:' + r] = true;
+    G.res[r] = Math.min(G.cap[r], G.res[r] + amt);
+    HUD.toast('+' + fmt(amt) + ' ' + RES_INFO[r].name, 'info');
+  }
+
+  // ---- panel
+  function build(root) {
+    const h = UI.h;
+    const btn = (label, fn, kind = 'ghost') => UI.btn(label, fn, kind);
+    const section = (title, ...kids) => h('div.of-section', h('div.of-h', title), ...kids);
+    const row = (...kids) => h('div.of-row', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', margin: '4px 0' } }, ...kids);
+    const input = (attrs) => h('input', Object.assign({ style: { width: '110px', padding: '6px 8px', borderRadius: '8px', border: '1px solid rgba(255,255,255,.18)', background: 'rgba(0,0,0,.35)', color: 'inherit' } }, attrs));
+    const select = (opts) => { const s = h('select', { style: { maxWidth: '230px', padding: '6px 8px', borderRadius: '8px', border: '1px solid rgba(255,255,255,.18)', background: 'rgba(10,14,26,.95)', color: 'inherit' } }); for (const [v, t] of opts) s.appendChild(h('option', { value: v }, t)); return s; };
+
+    root.appendChild(h('div.of-muted', { style: { margin: '0 0 8px' } }, 'Owner tools. Only visible in Microsoft Edge on this computer. Changes apply to this browser’s save.'));
+
+    const rSel = select(RES.map((r) => [r, RES_INFO[r].name]));
+    const rAmt = input({ type: 'number', value: '1000000', min: '1' });
+    root.appendChild(section('Resources',
+      row(btn('Fill all to cap', actions.fillAll, 'primary'), btn('Storage +5 (x32)', actions.storage5), btn('Storage +10 (x1024)', actions.storage10)),
+      row(rSel, rAmt, btn('Give', () => giveRes(rSel.value, +rAmt.value)))));
+
+    const bSel = select(BUILDING_ORDER.map((id) => [id, (BUILDINGS[id].tier ? TIER_NAMES[BUILDINGS[id].tier - 1] + ' · ' : '') + BUILDINGS[id].name]));
+    const bAmt = input({ type: 'number', value: '10', min: '1' });
+    root.appendChild(section('Machines', row(bSel, bAmt, btn('Give machines', () => giveMachines(bSel.value, +bAmt.value), 'primary'))));
+
+    root.appendChild(section('Progress',
+      row(btn('Unlock all research', actions.research), btn('Explore everything', actions.explore), btn('Activate all monuments', actions.monuments))));
+    root.appendChild(section('Dyson',
+      row(btn('+50 segments', actions.segments), btn('+1 Ring', actions.ring), btn('+1 Swarm', actions.swarm), btn('+1 Sphere', actions.sphere))));
+    root.appendChild(section('Interstellar',
+      row(btn('Range, starship & fleet', actions.interstellar), btn('Claim stars in range', actions.stars))));
+    root.appendChild(section('Dark Matter', row(btn('+10 DM', actions.dm10), btn('+100 DM', actions.dm100))));
+    root.appendChild(section('Time warp',
+      row(btn('10 minutes', () => actions.warp(600)), btn('1 hour', () => actions.warp(3600)), btn('4 hours', () => actions.warp(14400)))));
+    root.appendChild(section('This browser',
+      row(btn('Hide admin panel here', () => HUD.confirm('Remove the admin key from this browser? You can re-enable it with your setup link.', () => {
+        try { localStorage.removeItem(LS_KEY); } catch (e) { /* ignore */ }
+        A.enabled = false; HUD.toast('Admin panel disabled in this browser', 'info'); location.reload();
+      }, { title: 'Disable admin?', yes: 'Disable' }), 'danger'))));
+  }
+
+  A.init = function () {
+    HUD.registerTab({
+      id: 'admin', label: 'Admin', order: 120, visible: () => A.enabled,
+      icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
+      build,
+    });
+    check().then((ok) => {
+      A.enabled = ok;
+      if (ok) {
+        Bus.emit('unlock', { kind: 'tab', id: 'admin', name: 'Admin' });
+        if (QS.get('tab') === 'admin') setTimeout(() => HUD.openTab('admin'), 100);
+      }
+    }).catch(() => { A.enabled = false; });
+  };
+  A.give = giveMachines;
+  return A;
+})();
+
 // ===== 30_hud (part) =====
 // =====================================================================
 // ORBITAL FOUNDRY v2 - 30_hud.js  (owner: HUD builder)
@@ -12914,6 +13079,7 @@ const Main = (() => {
       Machines.init();
       Space.init();
       Interstellar.init();
+      if (typeof Admin !== 'undefined') Admin.init();
       HUD.init();
     } catch (e) { showFatal(e); return; }
 
