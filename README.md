@@ -1,4 +1,4 @@
-# Orbital Foundry
+# Space Foundry
 
 A low-poly 3D incremental space-mining game that runs in the browser. You start by hand-mining metal on a small
 faceted planet. From there you automate 22 resources, launch rockets to 13 destinations and wake the monuments of an

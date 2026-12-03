@@ -962,7 +962,7 @@ function makeRunState() {
 }
 function makeFullState() {
   return Object.assign(makeRunState(), {
-    v: 2, company: 'Orbital Foundry',
+    v: 2, company: 'Space Foundry',
     life: makeStats(),
     prestige: { dm: 0, dmTotal: 0, upgrades: {}, rebirths: 0, respecsUsed: 0, achRankAtRebirth: 1 },
     ach: {},
@@ -1744,6 +1744,7 @@ const Economy = {
     const mergeNum = (dst, src) => { if (src && typeof src === 'object') for (const k in dst) if (k in src) dst[k] = typeof dst[k] === 'object' && dst[k] ? (mergeNum(dst[k], src[k]), dst[k]) : num(src[k], dst[k]); };
     Object.assign(G, fresh);
     G.company = typeof d.company === 'string' ? d.company.slice(0, 40) : G.company;
+    if (G.company === 'Orbital Foundry') G.company = 'Space Foundry';
     mergeNum(G.res, d.res); mergeNum(G.store, d.store); mergeNum(G.count, d.count);
     for (const id in G.count) G.count[id] = Math.max(0, Math.min(Math.floor(G.count[id]), this.maxOf(id)));
     for (const k in d.off || {}) if (BUILDINGS[k]) G.off[k] = !!d.off[k];
@@ -1826,7 +1827,7 @@ const Economy = {
     this.checkProgress(true);
     Bus.emit('load', { fromSave: false, reset: true });
   },
-  setCompany(name) { G.company = String(name || '').trim().slice(0, 40) || 'Orbital Foundry'; Bus.emit('company', { name: G.company }); },
+  setCompany(name) { G.company = String(name || '').trim().slice(0, 40) || 'Space Foundry'; Bus.emit('company', { name: G.company }); },
 };
 
 // ===== 10_world (part) =====
@@ -11068,7 +11069,7 @@ const HUD = (() => {
 
   // ------------------------------------------------------------ top bar
   function refreshTop() {
-    txt($.coName, G.company || 'Orbital Foundry');
+    txt($.coName, G.company || 'Space Foundry');
     const rank = Economy.achRank();
     const dm = G.prestige.dm;
     txt($.coSub, 'Rank ' + rank + ' · ' + Economy.achPoints() + ' pts' + (G.prestige.rebirths ? ' · ' + fmt(dm) + ' DM' : ''));
@@ -11929,7 +11930,7 @@ const HUD = (() => {
             const s = exportNow();
             const a = document.createElement('a');
             a.href = URL.createObjectURL(new Blob([s], { type: 'text/plain' }));
-            a.download = 'orbital-foundry-' + new Date().toISOString().slice(0, 10) + '.txt';
+            a.download = 'space-foundry-' + new Date().toISOString().slice(0, 10) + '.txt';
             document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
           }, 'ghost small'),
           UI.btn([el('span', '', uIco('upload')), 'Import'], () => { if (ta.value.trim()) doImport(ta.value); else toast('Paste a save code first', 'warn', { force: true }); }, 'primary small'),
@@ -11941,7 +11942,7 @@ const HUD = (() => {
         confirm('Last chance. There is no undo. Really start over from nothing?', () => { closeDrawer(); Economy.reset(); }, { title: 'Really reset?', yes: 'Wipe it all' });
       }, { title: 'Hard reset?', yes: 'Continue' });
       sec('Danger zone', line('Hard reset', UI.btn([el('span', '', uIco('trash')), 'Reset everything'], hard, 'danger small'), 'asks twice'));
-      root.appendChild(el('div', 'of-muted ver', 'Orbital Foundry v' + VERSION + ' · keys: 1-9 panels, M mute, G galaxy, Space mine, Esc close'));
+      root.appendChild(el('div', 'of-muted ver', 'Space Foundry v' + VERSION + ' · keys: 1-9 panels, M mute, G galaxy, Space mine, Esc close'));
     },
   };
 
@@ -12894,7 +12895,7 @@ const Main = (() => {
     console.error(err);
     const el = document.createElement('div');
     el.style.cssText = 'position:fixed;inset:0;display:grid;place-items:center;background:#05070d;color:#ffb4b4;font:16px system-ui;z-index:99;padding:24px;text-align:center';
-    el.textContent = 'Orbital Foundry could not start: ' + (err && err.message ? err.message : err) + ' (WebGL required)';
+    el.textContent = 'Space Foundry could not start: ' + (err && err.message ? err.message : err) + ' (WebGL required)';
     document.body.appendChild(el);
   }
 
