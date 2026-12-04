@@ -626,6 +626,86 @@ single('met4', 'Nebula Weaver', { fam: 'meteorite', tier: 4, cat: 'industry', re
 single('collider', 'Antimatter Collider', { fam: 'antimatter', famLabel: 'Antimatter', tier: 1, cat: 'industry', res: 'antimatter', place: 'station', cost: { silver: 2e7, oil: 6e7, meteorite: 1.5e6 }, prod: { antimatter: 0.5 }, use: { plasma: 60, ice: 4000 }, unlock: 'mon:antimatter', desc: 'Particle collider that bottles antimatter.' });
 single('pad', 'Launch Pad', { fam: 'pad', cat: 'launch', res: 'fuel', place: 'pad', cost: { metal: 800, gems: 500, oil: 300 }, max: 1, growth: 1, unlock: 'tech:rocketry', desc: 'Where rockets are assembled and launched.' });
 
+// ---------------------------------------------------------------- per-machine output & input
+// Matched to the published per-machine numbers of the genre's original browser game (per machine, per
+// second). Costs, names and descriptions stay Space Foundry's own.
+const RATE_TABLE = {
+  metal:     [[1], [8, { energy: 2 }], [108, { energy: 9 }], [427, { energy: 24 }], [4768, { energy: 131 }]],
+  gems:      [[1], [4, { energy: 2 }], [89, { energy: 15 }], [358, { energy: 40 }], [3747, { energy: 260 }]],
+  wood:      [[1], [6, { energy: 4 }], [74, { energy: 16 }], [297, { energy: 43 }], [3278, { energy: 244 }]],
+  charcoal:  [[1, { wood: 2 }], [4, { energy: 3, wood: 6 }], [53, { energy: 13, wood: 56 }], [210, { energy: 34, wood: 148 }], [2267, { energy: 187, wood: 950 }]],
+  oil:       [[1], [10, { energy: 4 }], [63, { energy: 12 }], [246, { energy: 44 }], [2627, { energy: 258 }]],
+  silicon:   [[1], [9, { energy: 18 }], [40, { energy: 53 }], [157, { energy: 138 }], [1487, { energy: 746 }]],
+  uranium:   [[1], [9, { energy: 40 }], [61, { energy: 180 }], [235, { energy: 463 }], [2412, { energy: 2719 }]],
+  lava:      [[1], [7, { energy: 58 }], [43, { energy: 237 }], [187, { energy: 689 }], [2103, { energy: 4142 }]],
+  regolith:  [[1], [10, { energy: 20 }], [53, { energy: 70 }], [207, { energy: 182 }], [2122, { energy: 1216 }]],
+  methane:   [[1], [8, { energy: 16 }], [37, { energy: 49 }], [149, { energy: 132 }], [1393, { energy: 899 }]],
+  titanium:  [[1], [9, { energy: 13 }], [49, { energy: 46 }], [197, { energy: 123 }], [2106, { energy: 690 }]],
+  gold:      [[1], [8, { energy: 19 }], [51, { energy: 81 }], [211, { energy: 223 }], [2422, { energy: 1324 }]],
+  silver:    [[1], [13, { energy: 24 }], [53, { energy: 65 }], [208, { energy: 170 }], [2261, { energy: 1008 }]],
+  hydrogen:  [[1], [5, { energy: 63 }], [28, { energy: 238 }], [113, { energy: 613 }], [3562, { energy: 3562 }]],
+  helium:    [[1], [11, { energy: 72 }], [57, { energy: 248 }], [232, { energy: 670 }], [2369, { energy: 4075 }]],
+  ice:       [[1], [9, { energy: 83 }], [65, { energy: 397 }], [278, { energy: 1135 }], [2973, { energy: 7397 }]],
+  meteorite: [[1, { plasma: 3 }], [8, { plasma: 21 }], [72, { plasma: 111 }], [135, { plasma: 142 }]],
+  plasma:    [[1, { energy: 1000, hydrogen: 10 }], [10, { energy: 8500, helium: 80 }], [140, { energy: 15000, hydrogen: 100, helium: 100 }]],
+  lab:       [[0.1], [1], [10], [100], [1000]],
+  fuel:      [[0.2, { oil: 20, charcoal: 20 }], [1.5, { oil: 100, charcoal: 100 }], [20, { methane: 520 }]],
+};
+const SINGLE_RATES = {
+  engine: [2, { charcoal: 1 }], solar: [1.5], turbine: [23, { methane: 6 }], fission: [153, { uranium: 7 }],
+  dynamo: [191, { lava: 11 }], fusion: [273, { hydrogen: 10, helium: 10 }], collider: [0.5, { plasma: 100, ice: 12000 }],
+};
+for (const fam in RATE_TABLE) RATE_TABLE[fam].forEach(([out, use], i) => {
+  const b = BUILDINGS[FAMILIES[fam].tiers[i]];
+  if (!b) return;
+  b.prod = { [b.res]: out };
+  b.use = Object.assign({}, use || {});
+});
+for (const id in SINGLE_RATES) { const b = BUILDINGS[id], [out, use] = SINGLE_RATES[id]; b.prod = { [b.res]: out }; b.use = Object.assign({}, use || {}); }
+// batteries hold 50K / 500K / 5M / 50M / 500M energy
+FAMILIES.battery.tiers.forEach((id, i) => { const add = 5e4 * Math.pow(10, i); BUILDINGS[id].capAdd = { energy: add }; });
+
+// the original's heavier energy draw needs more power plants: make power and plasma cheaper to build
+for (const id of ['turbine', 'fission', 'dynamo', 'fusion', 'plasma1', 'plasma2', 'plasma3']) {
+  const b = BUILDINGS[id];
+  for (const r in b.cost) b.cost[r] = Math.ceil(b.cost[r] * 0.4);
+}
+
+// ---------------------------------------------------------------- descriptions (Space Foundry's own words)
+const DESCS = {
+  engine: 'Burns a lump of charcoal for a small, steady trickle of power.',
+  solar: 'Free power from sunlight. Slow, silent and needs no fuel.',
+  turbine: 'Burns Venusian methane in a roaring gas turbine. Big jump in power.',
+  fission: 'Splits uranium atoms. Cooling towers steam, the grid hums.',
+  dynamo: 'Drinks molten lava straight from the volcano and turns the heat into power.',
+  fusion: 'A captive star in a magnetic ring, fusing hydrogen and helium.',
+  battery1: 'A bank of chunky cells. +50K energy storage.',
+  battery2: 'Stacked capacitors that charge in a blink. +500K energy storage.',
+  battery3: 'Spinning flywheels in a vacuum vault. +5M energy storage.',
+  battery4: 'Graphene layers packed atom-thin. +50M energy storage.',
+  battery5: 'Borrows energy from empty space itself. +500M energy storage.',
+  lab1: 'A folding table, a microscope and a lot of curiosity.',
+  lab2: 'A proper classroom lab with fume hoods and real equipment.',
+  lab3: 'A whole campus of researchers working in shifts.',
+  lab4: 'A domed telescope that reads the secrets of the sky.',
+  lab5: 'A think-tank in orbit, thinking a thousand times faster than a field kit.',
+  chem: 'Brews rocket fuel from oil and charcoal. Thirsty and smoky.',
+  oxidizer: 'Liquid-oxygen tower that makes fuel far faster, and burns far more feedstock.',
+  hydrazine: 'Turns huge amounts of methane into high-grade rocket fuel.',
+  plasma1: 'Superheats hydrogen with a colossal energy draw until it becomes plasma.',
+  plasma2: 'A magnetic pit that cooks helium into plasma ten at a time.',
+  plasma3: 'Strips electrons by the trillion. Enormous plasma, enormous bill.',
+  psu1: 'Magnetic tank that holds 50K plasma without touching the walls.',
+  psu2: 'A bottle made of pure magnetic field. +500K plasma storage.',
+  met1: 'Prints meteorite out of plasma, one rock at a time.',
+  met2: 'A net in orbit that catches dust and fuses it into rock.',
+  met3: 'Crushes small moons into meteorite by the ton.',
+  met4: 'Condenses nebula gas straight into solid meteorite.',
+  collider: 'A ring collider that bottles antimatter. Uses plasma and a glacier of ice.',
+  pad: 'Where rockets are stacked, fuelled and launched.',
+};
+for (const id in DESCS) if (BUILDINGS[id]) BUILDINGS[id].desc = DESCS[id];
+
 const BUILD_CATS = [
   { id: 'earth', name: 'Earth Mining' },
   { id: 'space', name: 'Off-World' },
