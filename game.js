@@ -535,7 +535,7 @@ function producerFamily(fam, spec) {
 
 // ---- Earth producers
 producerFamily('metal', { label: 'Metal', res: 'metal', cat: 'earth', place: 'land', unlock: null, t1: { metal: 10 },
-  names: ['Pick Rig', 'Drill Tower', 'Core Borer', 'Quantum Excavator', 'Omniverse Excavator'],
+  names: ['Pick Rig', 'Drill Tower', 'Core Borer', 'Quantum Excavator', 'Multiversal Excavator'],
   descs: ['A hand-cranked pick on a tripod.', 'Powered drill tower with a spinning bit.', 'Bores straight through the crust.', 'Phases ore out of the bedrock.', 'A captive micro-singularity sorts the planet by element.'] });
 producerFamily('gems', { label: 'Gems', res: 'gems', cat: 'earth', place: 'land', unlock: null, t1: { metal: 15 },
   names: ['Gem Sifter', 'Crystal Saw', 'Prism Lattice', 'Geode Forge', 'Diamond Loom'],
