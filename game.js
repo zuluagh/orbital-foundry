@@ -10774,6 +10774,270 @@ const Admin = (() => {
   return A;
 })();
 
+// ===== 29_scimport (part) =====
+// =====================================================================
+// SPACE FOUNDRY - 29_scimport.js : "Import from Space Company" save converter.
+// Accepts the original browser game's export code (LZ-compressed Base64 of its save JSON) or the raw
+// save JSON, maps every machine / research / place / wonder / Dyson / interstellar / Dark Matter
+// value to its Space Foundry equivalent, and imports it as a normal v2 save.
+// =====================================================================
+const ScImport = (() => {
+  // ---------- LZ-style Base64 decoder (dictionary codes read LSB-first, 6 bits per Base64 char)
+  const ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+  const LOOKUP = {};
+  for (let i = 0; i < ALPHA.length; i++) LOOKUP[ALPHA[i]] = i;
+  function lzFromBase64(input) {
+    if (!input) return '';
+    const len = input.length;
+    let idx = 0, val = LOOKUP[input[idx++]] | 0, mask = 32;
+    const readBits = (n) => {
+      let out = 0;
+      for (let b = 0; b < n; b++) {
+        if (val & mask) out |= 1 << b;
+        mask >>= 1;
+        if (!mask) { mask = 32; val = LOOKUP[input[idx++]] | 0; }
+      }
+      return out;
+    };
+    const dict = [0, 1, 2];
+    let width = 3, budget = 4, next = 4;
+    let code = readBits(2);
+    let w;
+    if (code === 0) w = String.fromCharCode(readBits(8));
+    else if (code === 1) w = String.fromCharCode(readBits(16));
+    else return '';
+    dict[3] = w;
+    const out = [w];
+    for (;;) {
+      if (idx > len) return '';
+      code = readBits(width);
+      if (code === 0 || code === 1) {
+        dict[next++] = String.fromCharCode(readBits(code === 0 ? 8 : 16));
+        code = next - 1;
+        if (--budget === 0) { budget = 1 << width; width++; }
+      } else if (code === 2) {
+        return out.join('');
+      }
+      let entry;
+      if (dict[code] !== undefined && code > 2) entry = dict[code];
+      else if (code === next) entry = w + w[0];
+      else return null;
+      out.push(entry);
+      dict[next++] = w + entry[0];
+      if (--budget === 0) { budget = 1 << width; width++; }
+      w = entry;
+    }
+  }
+
+  /** text -> Space Company save object (throws on failure) */
+  function parse(text) {
+    const t = String(text || '').trim();
+    if (!t) throw new Error('Paste a Space Company save code first.');
+    let obj = null;
+    if (t[0] === '{') obj = JSON.parse(t);
+    else {
+      const clean = t.replace(/\s+/g, '');
+      let s = null;
+      try { s = lzFromBase64(clean); } catch (e) { s = null; }
+      if (s && s[0] === '{') obj = JSON.parse(s);
+      else { try { const j = decodeURIComponent(escape(atob(clean))); if (j[0] === '{') obj = JSON.parse(j); } catch (e) { /* ignore */ } }
+    }
+    if (!obj || typeof obj !== 'object') throw new Error('That does not look like a Space Company save code.');
+    if (obj.v === 2 && obj.res) throw new Error('That is already a Space Foundry code - use the normal Import above.');
+    if (!('metalStorage' in obj) && !('versionNumber' in obj) && !('miner' in obj)) throw new Error('That does not look like a Space Company save code.');
+    return obj;
+  }
+
+  // ---------- mapping tables (their save keys -> Space Foundry ids)
+  const RES_KEY = { metal: 'metal', gems: 'gem', wood: 'wood', charcoal: 'charcoal', oil: 'oil', silicon: 'silicon', uranium: 'uranium',
+    lava: 'lava', regolith: 'lunarite', methane: 'methane', titanium: 'titanium', gold: 'gold', silver: 'silver', hydrogen: 'hydrogen',
+    helium: 'helium', ice: 'ice', meteorite: 'meteorite', energy: 'energy', plasma: 'plasma', science: 'science', fuel: 'rocketFuel', antimatter: 'antimatter' };
+  const FAM_KEYS = {
+    metal: ['miner', 'heavyDrill', 'gigaDrill', 'quantumDrill', 'multiDrill'],
+    gems: ['gemMiner', 'advancedDrill', 'diamondDrill', 'carbyneDrill', 'diamondChamber'],
+    wood: ['woodcutter', 'laserCutter', 'deforester', 'infuser', 'forest'],
+    charcoal: ['woodburner', 'furnace', 'kiln', 'fryer', 'microPollutor'],
+    oil: ['pump', 'pumpjack', 'oilField', 'oilRig', 'fossilator'],
+    silicon: ['blowtorch', 'scorcher', 'annihilator', 'desert', 'tardis'],
+    uranium: ['grinder', 'cubic', 'enricher', 'recycler', 'planetNuke'],
+    lava: ['crucible', 'extractor', 'extruder', 'veluptuator', 'condensator'],
+    regolith: ['moonWorker', 'moonDrill', 'moonQuarry', 'planetExcavator', 'cloner'],
+    methane: ['vacuum', 'suctionExcavator', 'spaceCow', 'vent', 'interCow'],
+    titanium: ['explorer', 'lunariteDrill', 'pentaDrill', 'titanDrill', 'club'],
+    gold: ['droid', 'destroyer', 'deathStar', 'actuator', 'philosopher'],
+    silver: ['scout', 'spaceLaser', 'bertha', 'cannon', 'werewolf'],
+    hydrogen: ['collector', 'magnet', 'eCell', 'hindenburg', 'harvester'],
+    helium: ['drone', 'tanker', 'compressor', 'skimmer', 'cage'],
+    ice: ['icePick', 'iceDrill', 'freezer', 'mrFreeze', 'overexchange'],
+    meteorite: ['printer', 'web', 'smasher', 'nebulous'],
+    lab: ['lab', 'labT2', 'labT3', 'labT4', 'labT5'],
+    battery: ['battery', 'batteryT2', 'batteryT3', 'batteryT4', 'batteryT5'],
+    plasma: ['heater', 'plasmatic', 'bath'],
+    psu: ['PSU', 'PSUT2'],
+    fuel: ['chemicalPlant', 'oxidisation', 'hydrazine'],
+  };
+  const SINGLE_KEYS = { engine: 'charcoalEngine', solar: 'solarPanel', turbine: 'methaneStation', fission: 'nuclearStation', dynamo: 'magmatic', fusion: 'fusionReactor' };
+  const TECH_KEYS = {
+    unlockStorage: 'storage', unlockBasicEnergy: 'combustion', unlockOil: 'oil', unlockSolar: 'solar', unlockMachines: 'machines2',
+    unlockDestruction: 'decom', unlockSolarSystem: 'rocketry', unlockRocketFuelT2: 'oxidizer', unlockRocketFuelT3: 'hydrazine',
+    unlockLabT2: 'labs2', unlockLabT3: 'labs3', unlockLabT4: 'labs4', unlockBatteries: 'batteries1', unlockBatteriesT2: 'batteries2',
+    unlockBatteriesT3: 'batteries3', unlockBatteriesT4: 'batteries4', unlockPlasma: 'plasma1', unlockPlasmaTier2: 'plasma2',
+    unlockPSU: 'psu1', unlockPSUT2: 'psu2', unlockEmc: 'emc', unlockMeteorite: 'meteorite', unlockMeteoriteTier1: 'meteorite',
+    unlockMeteoriteTier2: 'meteorite2', unlockDyson: 'dyson', unlockDysonSphere: 'dyson2', upgradeEngineTech: 'turbo',
+    upgradeResourceTech: 'tooling', upgradeSolarTech: 'thinfilm',
+  };
+  const REPEAT_KEYS = { efficiencyResearch: 'effRes', scienceEfficiencyResearch: 'effSci', energyEfficiencyResearch: 'effEnergy', batteryEfficiencyResearch: 'effBattery' };
+  const PLACE_KEYS = { moon: 'moon', venus: 'venus', mars: 'mars', asteroidBelt: 'asteroids', wonderStation: 'station', jupiter: 'jupiter',
+    saturn: 'saturn', uranus: 'uranus', neptune: 'neptune', pluto: 'pluto', kuiperBelt: 'kuiper', solCenter: 'helios', mercury: 'mercury' };
+  const WONDER_KEYS = { precious: 'gilded', energetic: 'ember', tech: 'circuit', meteorite: 'meteor', comms: 'signal', rocket: 'thruster',
+    antimatter: 'antimatter', portalRoom: 'portal', portal: 'portal', stargate: 'stargate' };
+  const SHIP_KEYS = { scout: 'scout', frigate: 'lancer', corvette: 'corvette', battlecruiser: 'cruiser', capitalship: 'dreadnought', capitalShip: 'dreadnought' };
+  const UPGRADE_KEYS = { increaseProd1: 'dmBoost', empowerManualGains: 'ironGrip', startingStorage: 'headStart', storageDiscount: 'bulkSilos',
+    T3Plasma: 'plasma3', floor1Discount: 'patron1', floor23Discount: 'patron2', autoEmc: 'autoSynth', startingLabs: 'endowment',
+    labDiscount: 'grants', T5Labs: 'lab5', energyEff: 'gridMastery', T1Discount: 'bulkContracts', T5Batteries: 'battery5',
+    T5Machines: 'tier5', chemicalBoost: 'refinery', rocketDiscount: 'alloys', meteoriteTier3: 'meteor3', meteoriteTier4: 'meteor4' };
+
+  const num = (v) => { v = +v; return isFinite(v) && v > 0 ? v : 0; };
+  const int = (v) => Math.floor(num(v));
+  const stat = (o, k) => { const e = o.statistics && o.statistics.entries && o.statistics.entries[k]; return e ? num(e.va ?? e.v) : 0; };
+
+  /** Space Company save object -> {save (v2 object), summary} */
+  function convert(o) {
+    const f = makeFullState();
+    const d = {
+      v: 2, savedAt: Date.now(), company: typeof o.companyName === 'string' && o.companyName.trim() ? o.companyName.trim().slice(0, 40) : 'Space Foundry',
+      res: f.res, store: f.store, count: f.count, off: {}, famOff: {}, tech: {}, places: {}, rocket: 0, monuments: f.monuments, helios: {},
+      emcAuto: null, dyson: f.dyson, inter: f.inter, goalIndex: 0, seen: {}, time: 0, victory: false, stats: f.stats, life: f.life,
+      prestige: f.prestige, ach: {},
+    };
+    const notes = [];
+    // resources + storage (their cap 50*2^n, ours 100*2^level -> same cap when level = log2(cap/100))
+    for (const r in RES_KEY) {
+      const k = RES_KEY[r];
+      d.res[r] = num(o[k]);
+      d.stats.produced[r] = d.life.produced[r] = d.res[r];
+      if (RES_INFO[r].noStore) continue;
+      const cap = num(o[k + 'Storage']) || (r === 'fuel' ? d.res[r] : 0);
+      if (cap > RES_INFO[r].baseCap) d.store[r] = Math.max(0, Math.ceil(Math.log2(cap / RES_INFO[r].baseCap) - 1e-9));
+    }
+    // machines
+    let machines = 0;
+    for (const fam in FAM_KEYS) FAM_KEYS[fam].forEach((k, i) => { const id = FAMILIES[fam].tiers[i]; if (id) { d.count[id] = int(o[k]); machines += d.count[id]; } });
+    for (const id in SINGLE_KEYS) { d.count[id] = int(o[SINGLE_KEYS[id]]); machines += d.count[id]; }
+    // research
+    const tech = (o.tech && o.tech.i) || {};
+    const lvl = (k) => { const e = tech[k]; return e ? int(e.current ?? e.c ?? (e === true ? 1 : 0)) : 0; };
+    for (const k in TECH_KEYS) if (lvl(k) > 0) d.tech[TECH_KEYS[k]] = 1;
+    for (const k in REPEAT_KEYS) if (lvl(k) > 0) d.tech[REPEAT_KEYS[k]] = lvl(k);
+    if (d.count.silicon1 + d.count.silicon2 + d.count.silicon3 + d.count.silicon4 > 0 || num(o.silicon) > 0) d.tech.silicon = 1;
+    if (d.count.turbine > 0) d.tech.turbine = 1;
+    if (d.count.fusion > 0) d.tech.fusion = 1;
+    if (d.count.pad === 0 && (o.rocketLaunched || d.tech.rocketry)) d.count.pad = 1;
+    // places, Helios, wonders
+    for (const p of o.explored || []) if (PLACE_KEYS[p]) d.places[PLACE_KEYS[p]] = true;
+    if (d.places.helios) { if (d.tech.plasma1) d.helios.plasma = true; if (d.tech.emc) d.helios.emc = true; if (d.tech.dyson) d.helios.dyson = true; }
+    d.rocket = d.count.pad ? 1 : 0;
+    for (const w of o.activated || []) if (WONDER_KEYS[w]) d.monuments[WONDER_KEYS[w]] = 2;
+    // Dyson
+    d.dyson.segments = int(o.dyson); d.dyson.rings = int(o.ring); d.dyson.swarms = int(o.swarm); d.dyson.spheres = int(o.sphere);
+    d.victory = d.dyson.spheres > 0;
+    // interstellar
+    const I = o.interstellar || {};
+    const cnt = (sec, k) => (I[sec] && I[sec][k] ? int(I[sec][k].count) : 0);
+    d.inter.comms.breakthrough = Math.min(1, cnt('comms', 'astroBreakthrough'));
+    d.inter.comms.radar = cnt('comms', 'IRS');
+    d.inter.parts.hull = Math.min(STARSHIP_PARTS.hull.need, cnt('rocketParts', 'shield'));
+    d.inter.parts.engine = Math.min(STARSHIP_PARTS.engine.need, cnt('rocketParts', 'engine'));
+    d.inter.parts.fin = Math.min(STARSHIP_PARTS.fin.need, cnt('rocketParts', 'aero'));
+    d.inter.starship = !!(I.rocket && I.rocket.tier1Rocket && I.rocket.tier1Rocket.built);
+    d.count.collider = Math.max(d.count.collider, cnt('antimatter', 'drive'));
+    const mil = (I.military && (I.military.entries || I.military)) || {};
+    for (const k in SHIP_KEYS) if (mil[k] && typeof mil[k] === 'object') { const n = int(mil[k].count); d.inter.ships[SHIP_KEYS[k]] += n; d.inter.active[SHIP_KEYS[k]] += n; }
+    const used = new Set();
+    let stars = 0;
+    for (const k in I.stars || {}) {
+      const s = I.stars[k];
+      if (!s || !(s.explored || s.owned || num(s.spy) > 0)) continue;
+      let best = null, bd = 0.6;
+      for (const id of STAR_ORDER) { if (used.has(id)) continue; const dd = Math.abs(STARS[id].dist - num(s.distance)); if (dd < bd) { bd = dd; best = id; } }
+      if (!best) continue;
+      used.add(best); stars++;
+      d.inter.stars[best] = { explored: !!(s.explored || s.owned), spied: num(s.spy) > 0, owned: !!s.owned };
+    }
+    // Dark Matter, upgrades, rebirths
+    const sg = o.stargaze || {};
+    const dmE = sg.entries && sg.entries.darkMatter;
+    if (dmE) { d.prestige.dm = int(dmE.count); d.prestige.dmTotal = d.prestige.dm; }
+    for (const k in sg.upgradeEntries || {}) {
+      const u = sg.upgradeEntries[k];
+      if (u && (u.achiev || u.achieved) && UPGRADE_KEYS[k]) { d.prestige.upgrades[UPGRADE_KEYS[k]] = true; d.prestige.dmTotal += UPGRADES[UPGRADE_KEYS[k]].cost; }
+    }
+    d.prestige.rebirths = int(stat(o, 'rebirthCount'));
+    // statistics
+    const S = { handMined: stat(o, 'manualResources'), research: stat(o, 'techResearched'), explored: stat(o, 'placesExplored'),
+      monumentsBuilt: stat(o, 'wondersBuilt'), monumentsActivated: stat(o, 'wondersActivated'), playTime: stat(o, 'timePlayed') };
+    S.clicks = S.handMined;
+    S.built = [1, 2, 3, 4, 5, 6].reduce((a, t) => a + stat(o, 'tierOwned' + t), 0) || machines;
+    S.ships = SHIP_ORDER.reduce((a, c) => a + d.inter.ships[c], 0);
+    for (const k in S) { d.stats[k] = S[k]; d.life[k] = S[k]; }
+    d.life.segments = d.dyson.segments + d.dyson.rings * DYSON.ring.segments + d.dyson.swarms * DYSON.swarm.segments + d.dyson.spheres * DYSON.sphere.segments;
+    for (const k of ['rings', 'swarms', 'spheres']) d.life[k] = d.stats[k] = d.dyson[k];
+    if (num(o.energy) > 0) notes.push('Energy is limited by Space Foundry battery sizes, so very large energy stockpiles are trimmed to your battery cap.');
+    for (const p of ['mercury', 'uranus', 'neptune']) if (!d.places[p] && d.places.saturn) { notes.push('Mercury, Uranus and Neptune are extra Space Foundry destinations - fly there for their bonuses.'); break; }
+    const summary = {
+      company: d.company, machines, research: Object.keys(d.tech).length, places: Object.keys(d.places).length,
+      monuments: MONUMENT_ORDER.filter((m) => d.monuments[m] === 2).length, dyson: { ...d.dyson }, stars,
+      ships: S.ships, dm: d.prestige.dm, upgrades: Object.keys(d.prestige.upgrades).length, rebirths: d.prestige.rebirths,
+      playTime: S.playTime, notes,
+    };
+    return { save: d, summary };
+  }
+
+  /** text -> {code (Space Foundry export code), summary}; throws with a readable message */
+  function toCode(text) {
+    const { save, summary } = convert(parse(text));
+    return { code: btoa(unescape(encodeURIComponent(JSON.stringify(save)))), summary };
+  }
+  function importText(text) {
+    const { code, summary } = toCode(text);
+    if (!Economy.importSave(code)) throw new Error('The converted save could not be loaded.');
+    return summary;
+  }
+
+  // ---------- Settings UI (HUD calls ScImport.ui() inside its Settings tab)
+  function describe(s) {
+    const lines = [
+      `Company: ${s.company}`,
+      `${fmt(s.machines)} machines, ${s.research} research, ${s.places} places explored, ${s.monuments}/9 monuments`,
+      `Dyson: ${s.dyson.rings} rings, ${s.dyson.swarms} swarms, ${s.dyson.spheres} spheres, ${s.dyson.segments} loose segments`,
+      `${s.stars} star systems, ${s.ships} warships, ${s.dm} Dark Matter, ${s.upgrades} upgrades, ${s.rebirths} rebirths`,
+      s.playTime ? `Time played: ${fmtTime(s.playTime)}` : null,
+    ].filter(Boolean);
+    return lines.concat(s.notes);
+  }
+  function ui() {
+    const h = UI.h;
+    const ta = h('textarea.of-input.save-box', { rows: 3, spellcheck: 'false', placeholder: 'Paste the export code from the original Space Company game (its Import/Export box), or its raw save.' });
+    ta.addEventListener('keydown', (e) => e.stopPropagation());
+    const info = h('div.of-muted', { style: { whiteSpace: 'pre-line', fontSize: '12px', lineHeight: '1.5' } },
+      'Bring your progress over from the original Space Company. Every machine, research, explored place, wonder, Dyson structure, starship part, warship and Dark Matter upgrade is converted to its Space Foundry equivalent.');
+    const check = () => {
+      try { const { summary } = toCode(ta.value); UI.text(info, 'Ready to import:\n' + describe(summary).join('\n')); return true; }
+      catch (e) { UI.text(info, e.message || String(e)); HUD.toast(e.message || 'Could not read that code', 'error', { force: true }); return false; }
+    };
+    const go = () => {
+      if (!check()) return;
+      HUD.confirm('This replaces your current Space Foundry progress with the converted Space Company save. Export a backup first if you want to keep it.', () => {
+        try { const s = importText(ta.value); HUD.toast('Imported ' + s.company + ' from Space Company', 'success', { force: true }); ta.value = ''; }
+        catch (e) { HUD.toast(e.message || 'Import failed', 'error', { force: true }); }
+      }, { title: 'Import from Space Company?', yes: 'Convert & import' });
+    };
+    return [info, ta, h('div.of-row.btn-row', UI.btn('Check code', check, 'ghost small'), UI.btn('Convert & import', go, 'primary small'))];
+  }
+
+  return { parse, convert, toCode, importText, ui, lzFromBase64 };
+})();
+
 // ===== 30_hud (part) =====
 // =====================================================================
 // ORBITAL FOUNDRY v2 - 30_hud.js  (owner: HUD builder)
@@ -12102,6 +12366,7 @@ const HUD = (() => {
           UI.btn([el('span', '', uIco('upload')), 'File'], () => file.click(), 'ghost small'),
           file),
         UI.h('div.of-row.btn-row', UI.btn([el('span', '', uIco('save')), 'Save now'], () => doSave(), 'ghost small')));
+      if (typeof ScImport !== 'undefined') sec('Import from Space Company', ...ScImport.ui());
       // danger
       const hard = () => confirm('This wipes EVERYTHING: machines, research, places, Dark Matter, achievements and upgrades. Settings are kept.', () => {
         confirm('Last chance. There is no undo. Really start over from nothing?', () => { closeDrawer(); Economy.reset(); }, { title: 'Really reset?', yes: 'Wipe it all' });
