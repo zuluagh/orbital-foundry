@@ -485,7 +485,7 @@ const BUILDINGS = {};
 const BUILDING_ORDER = [];
 const FAMILIES = {};         // fam id -> {id, label, cat, res, tiers:[building ids]}
 const FAMILY_ORDER = [];
-const TIER_K = [1, 22, 600, 15000, 400000];          // cost multiplier per tier
+const TIER_K = [1, 12, 250, 6000, 150000];          // cost multiplier per tier
 const TIER_PROD = [1, 8, 45, 220, 1200];             // output multiplier per tier
 const TIER_ENERGY = [0, 2, 9, 40, 180];              // energy use per machine
 const TIER_INPUT = [2, 1.5, 1, 0.75, 0.5];           // input-per-output ratio for converter families
@@ -546,36 +546,36 @@ producerFamily('oil', { label: 'Oil', res: 'oil', cat: 'earth', places: ['land',
 producerFamily('silicon', { label: 'Silicon', res: 'silicon', cat: 'earth', place: 'desert', unlock: 'tech:silicon', t1: { metal: 300, gems: 200 },
   names: ['Sand Kiln', 'Glass Furnace', 'Dune Crawler', 'Solar Smelter', 'Wafer Foundry'],
   descs: ['Bakes desert sand into silicon.', 'Arc furnace for metallurgical silicon.', 'Crawls dunes, eats sand.', 'Mirror field melts sand with sunlight.', 'Grows perfect silicon boules.'] });
-producerFamily('uranium', { label: 'Uranium', res: 'uranium', cat: 'earth', place: 'land', unlock: 'mon:gilded', t1: { metal: 15000, gems: 9000, regolith: 4000 },
+producerFamily('uranium', { label: 'Uranium', res: 'uranium', cat: 'earth', place: 'land', unlock: 'mon:gilded', t1: { metal: 6000, gems: 4000, regolith: 1500 },
   names: ['Ore Sifter', 'Centrifuge', 'Enrichment Hall', 'Isotope Forge', 'Breeder Core'],
   descs: ['Sifts pitchblende from tailings.', 'Gas centrifuge cascade.', 'Industrial enrichment hall.', 'Builds isotopes atom by atom.', 'Breeds more fuel than it burns.'] });
-producerFamily('lava', { label: 'Lava', res: 'lava', cat: 'earth', place: 'volcano', unlock: 'mon:ember', t1: { metal: 40000, gems: 25000, titanium: 6000 }, energyMul: 2,
+producerFamily('lava', { label: 'Lava', res: 'lava', cat: 'earth', place: 'volcano', unlock: 'mon:ember', t1: { metal: 15000, gems: 10000, titanium: 2500 }, energyMul: 2,
   names: ['Lava Ladle', 'Magma Tap', 'Caldera Pump', 'Mantle Siphon', 'Core Tap'],
   descs: ['A very long, very hot ladle.', 'Taps a magma chamber.', 'Pumps straight out of the caldera.', 'Siphons the upper mantle.', 'Taps the outer core itself.'] });
 
 // ---- Off-world producers
-producerFamily('regolith', { label: 'Regolith', res: 'regolith', cat: 'space', place: 'moon', unlock: 'place:moon', t1: { metal: 400, gems: 300 },
+producerFamily('regolith', { label: 'Regolith', res: 'regolith', cat: 'space', place: 'moon', unlock: 'place:moon', t1: { metal: 150, gems: 100 },
   names: ['Moon Rover', 'Regolith Scoop', 'Crater Quarry', 'Mass Driver', 'Lunar Hive'],
   descs: ['Six-wheeled rover with a scoop.', 'Bucket-wheel regolith scoop.', 'Quarries whole crater walls.', 'Flings ore into orbit on a rail.', 'A self-building lunar colony.'] });
-producerFamily('methane', { label: 'Methane', res: 'methane', cat: 'space', place: 'venus', unlock: 'place:venus', t1: { metal: 600, regolith: 250 },
+producerFamily('methane', { label: 'Methane', res: 'methane', cat: 'space', place: 'venus', unlock: 'place:venus', t1: { metal: 300, regolith: 60 },
   names: ['Cloud Skimmer', 'Vent Harvester', 'Acid Refinery', 'Sky Platform', 'Storm Engine'],
   descs: ['Balloon skimmer in the Venusian clouds.', 'Harvests volcanic vents.', 'Refinery that eats acid rain.', 'Floating city-sized platform.', 'Harnesses a permanent storm.'] });
-producerFamily('titanium', { label: 'Titanium', res: 'titanium', cat: 'space', place: 'mars', unlock: 'place:mars', t1: { gems: 1200, regolith: 400 },
+producerFamily('titanium', { label: 'Titanium', res: 'titanium', cat: 'space', place: 'mars', unlock: 'place:mars', t1: { gems: 500, regolith: 120 },
   names: ['Red Drill', 'Canyon Borer', 'Ridge Smelter', 'Olympus Rig', 'Ferro Colony'],
   descs: ['Drill rig on the red plains.', 'Bores into canyon walls.', 'Smelts ore on the ridge line.', 'Giant rig on the tallest volcano.', 'A colony that lives to mine.'] });
-producerFamily('gold', { label: 'Gold', res: 'gold', cat: 'space', place: 'asteroids', unlock: 'place:asteroids', t1: { regolith: 2000, titanium: 600 },
+producerFamily('gold', { label: 'Gold', res: 'gold', cat: 'space', place: 'asteroids', unlock: 'place:asteroids', t1: { metal: 1500, regolith: 600, titanium: 120 },
   names: ['Prospector Drone', 'Rock Cracker', 'Asteroid Tug', 'Belt Refinery', 'Midas Array'],
   descs: ['Pokes asteroids for gold.', 'Cracks rocks open with charges.', 'Tows whole asteroids home.', 'Refinery anchored in the belt.', 'Transmutes rubble into gold.'] });
-producerFamily('silver', { label: 'Silver', res: 'silver', cat: 'space', place: 'asteroids', unlock: 'place:asteroids', t1: { regolith: 1800, titanium: 700 },
+producerFamily('silver', { label: 'Silver', res: 'silver', cat: 'space', place: 'asteroids', unlock: 'place:asteroids', t1: { gems: 1500, regolith: 550, titanium: 140 },
   names: ['Survey Probe', 'Ore Laser', 'Fragment Net', 'Comet Catcher', 'Argent Forge'],
   descs: ['Surveys rocks for silver veins.', 'Vaporises rock, keeps the silver.', 'Nets drifting fragments.', 'Catches passing comets.', 'Forges silver from stellar dust.'] });
-producerFamily('hydrogen', { label: 'Hydrogen', res: 'hydrogen', cat: 'space', place: 'jupiter', unlock: 'place:jupiter', t1: { titanium: 6000, gold: 1500 }, energyMul: 3, prodMul: 2,
+producerFamily('hydrogen', { label: 'Hydrogen', res: 'hydrogen', cat: 'space', place: 'jupiter', unlock: 'place:jupiter', t1: { metal: 5000, titanium: 1500, gold: 400 }, energyMul: 3, prodMul: 2,
   names: ['Gas Scoop', 'Ion Collector', 'Storm Siphon', 'Deep Dive Station', 'Jovian Lung'],
   descs: ['Dips into the upper clouds.', 'Magnetic ion collector.', 'Siphons the Great Storm.', 'Station that dives and resurfaces.', 'Breathes the planet in.'] });
-producerFamily('helium', { label: 'Helium', res: 'helium', cat: 'space', place: 'saturn', unlock: 'place:saturn', t1: { titanium: 9000, silver: 2500 }, energyMul: 3, prodMul: 2,
+producerFamily('helium', { label: 'Helium', res: 'helium', cat: 'space', place: 'saturn', unlock: 'place:saturn', t1: { gems: 6000, titanium: 2200, silver: 600 }, energyMul: 3, prodMul: 2,
   names: ['Ring Skimmer', 'Helium Tanker', 'Ring Harvester', 'Moon Liquefier', 'Saturn Crown'],
   descs: ['Skims the ring plane.', 'Tanker that never stops filling.', 'Harvests ring ice for helium.', 'Liquefies a whole moon\'s atmosphere.', 'A crown of collectors around the planet.'] });
-producerFamily('ice', { label: 'Ice', res: 'ice', cat: 'space', place: 'pluto', unlock: 'place:pluto', t1: { titanium: 8000, hydrogen: 2000 }, energyMul: 4, prodMul: 2.5,
+producerFamily('ice', { label: 'Ice', res: 'ice', cat: 'space', place: 'pluto', unlock: 'place:pluto', t1: { metal: 8000, titanium: 2500, hydrogen: 600 }, energyMul: 4, prodMul: 2.5,
   names: ['Ice Pick', 'Frost Drill', 'Glacier Cutter', 'Cryo Quarry', 'Nitrogen Lake'],
   descs: ['A pick, on Pluto. Brave.', 'Heated frost drill.', 'Cuts glaciers into blocks.', 'Quarries cryovolcano fields.', 'Harvests a whole frozen lake.'] });
 
