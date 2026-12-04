@@ -535,7 +535,7 @@ function producerFamily(fam, spec) {
 
 // ---- Earth producers
 producerFamily('metal', { label: 'Metal', res: 'metal', cat: 'earth', place: 'land', unlock: null, t1: { metal: 10 },
-  names: ['Pick Rig', 'Drill Tower', 'Core Borer', 'Quantum Excavator', 'Singularity Mine'],
+  names: ['Pick Rig', 'Drill Tower', 'Core Borer', 'Quantum Excavator', 'Omniverse Excavator'],
   descs: ['A hand-cranked pick on a tripod.', 'Powered drill tower with a spinning bit.', 'Bores straight through the crust.', 'Phases ore out of the bedrock.', 'A captive micro-singularity sorts the planet by element.'] });
 producerFamily('gems', { label: 'Gems', res: 'gems', cat: 'earth', place: 'land', unlock: null, t1: { metal: 15 },
   names: ['Gem Sifter', 'Crystal Saw', 'Prism Lattice', 'Geode Forge', 'Diamond Loom'],
@@ -712,7 +712,7 @@ const DESCS_V3 = {
   metal2: 'A powered drill tower that bores into the bedrock and lifts metal ore in bulk.',
   metal3: 'A massive boring machine that tunnels deep into the crust and extracts ore at enormous speed.',
   metal4: 'Bends the space-time around an ore seam, extracting metal far faster than conventional drilling.',
-  metal5: 'Uses a contained singularity to draw metal from neighbouring layers of reality where it is abundant.',
+  metal5: 'Opens a stable rift into parallel universes and draws metal from realities where it is abundant.',
   gems1: 'A worker with a hardened pick who sifts gravel beds for raw gemstones.',
   gems2: 'A diamond-edged saw that cuts raw crystal in bulk. Harder stone keeps it slower than metal drills.',
   gems3: 'Grows and harvests crystal on a resonant lattice using the hardest cutting tips available on Earth.',
