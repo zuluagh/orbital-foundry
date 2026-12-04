@@ -325,9 +325,14 @@ const FX = (() => {
         n++;
       }
     }
+    // v2.1 perf: an empty pool costs no draw call and no buffer upload
+    const was = mesh.count;
     mesh.count = n;
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.visible = n > 0;
+    if (n || was) {
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
   }
   function update(dt) {
     if (!scene) return;
@@ -407,8 +412,9 @@ const UI = {
       chip.classList.toggle('ok', have + 1e-9 >= need);
       chip.classList.toggle('bad', have + 1e-9 < need);
       chip.classList.toggle('cap', need > (G.cap[r] ?? Infinity) + 1e-9);
-      chip.title = (RES_INFO[r] ? RES_INFO[r].name : r) + ': ' + fmt(have) + ' / ' + fmt(need) +
+      const tt = (RES_INFO[r] ? RES_INFO[r].name : r) + ': ' + fmt(have) + ' / ' + fmt(need) +
         (need > (G.cap[r] ?? Infinity) ? ' (needs more storage)' : '');
+      if (chip.title !== tt) chip.title = tt;
     }
   },
   refreshAll(root) { root.querySelectorAll('[data-of-cost]').forEach((el) => UI.refreshCost(el)); },
@@ -913,6 +919,7 @@ const Settings = {
     notifications: true, saveToasts: false, hideGather: false, compact: false,
     redCosts: true, redDestroy: true, hideCompleted: false,
     sfx: true, volume: 0.6, bloom: true, shadows: true, reduceMotion: false, spin: true,
+    quality: 'auto',        // auto | high | medium | low  (World/Machines/Space read it; Bus 'settings' on change)
   },
   THEMES: ['nebula'],       // HUD replaces with its list at init
   load() {
@@ -3570,9 +3577,12 @@ const World = (() => {
     const sg = new THREE.BufferGeometry();
     sg.setAttribute('position', new THREE.Float32BufferAttribute(stems, 3));
     scene.add(new THREE.LineSegments(sg, new THREE.LineBasicMaterial({ color: C('#8fa6ff'), transparent: true, opacity: 0.13, depthWrite: false, blending: THREE.AdditiveBlending })));
-    gal = W.galaxy = { scene, root, stars, sol, neb };
+    gal = W.galaxy = { scene, root, stars, sol, neb, dust: pts, rings };
+    // spiral-galaxy backdrop lives in 12_galaxy.js (Galaxy); it may hide/replace neb/dust
+    if (typeof Galaxy !== 'undefined' && Galaxy.build) Galaxy.build(gal, W);
   }
   function updateGalaxy(dt, t) {
+    if (typeof Galaxy !== 'undefined' && Galaxy.update) Galaxy.update(dt, t, W.camera);
     nebMat.uniforms.uTime.value = t;
     galStarMat.uniforms.uTime.value = t;
     gal.neb.position.copy(W.camera.position);
@@ -3808,6 +3818,11 @@ const World = (() => {
     W.sunLight.castShadow = on;
     W.scene.traverse((o) => { const m = o.material; if (m) (Array.isArray(m) ? m : [m]).forEach((x) => { x.needsUpdate = true; }); });
   }
+  /** bloom internal resolution follows the quality level (W._bloomK of the drawing buffer) */
+  function scaleBloom(bp) {
+    const f = bp.setSize.bind(bp);
+    bp.setSize = (w, h) => f(Math.max(2, Math.round(w * W._bloomK)), Math.max(2, Math.round(h * W._bloomK)));
+  }
   function setBloom(on) {
     W.bloom.enabled = !!on;
     if (W.galaxyBloom) W.galaxyBloom.enabled = !!on;
@@ -3816,6 +3831,151 @@ const World = (() => {
     setBloom(Settings.get('bloom') !== false);
     setShadows(Settings.get('shadows') !== false);
     if (Settings.get('spin') === false) W.spin = false;
+  }
+
+  // ------------------------------------------------------------ quality presets (v2.1). Golden rule: every level LOOKS the same.
+  // Levels only change invisible costs: pixel-ratio cap on hi-DPI screens (identical on dpr-1 screens), bloom internal
+  // resolution (never below 1 render pixel per CSS pixel), shadow-map refresh rate (Earth spins ~0.004 units/frame).
+  // All levels: the shadow map (covers only the Earth) is re-rendered only while the Earth is on screen.
+  const QUAL = {
+    high:   { pr: 2,   bloom: 1,   bloomCss: 1, shadowEvery: 1 },
+    medium: { pr: 1.5, bloom: 0.5, bloomCss: 1, shadowEvery: 2 },
+    low:    { pr: 1,   bloom: 0.5, bloomCss: 0.5, shadowEvery: 3 },
+  };
+  const LEVELS = ['high', 'medium', 'low'];
+  const AUTO_KEY = 'orbital-foundry-autoq';
+  const Q = (W.quality = { mode: 'auto', level: 'high', fps: 60 });
+  const qs = { t0: 0, last: 0, S: [], sum: 0, changedAt: 0, upAt: 0, block: {}, blockLen: 45000, frame: 0, lastShadow: -99, stale: true };
+  W._bloomK = 1;
+  function applyQuality(level, why) {
+    if (!QUAL[level]) level = 'high';
+    const prev = Q.level, q = QUAL[level], r = W.renderer;
+    Q.level = level;
+    const pr = Math.min(window.devicePixelRatio || 1, q.pr);
+    W._bloomK = Math.min(1, Math.max(q.bloom, q.bloomCss / pr));
+    if (r.getPixelRatio() !== pr) {
+      r.setPixelRatio(pr);
+      W.composer.setPixelRatio(pr);
+      if (W.galaxyComposer) W.galaxyComposer.setPixelRatio(pr);
+    }
+    W.onResize();
+    qs.stale = true;
+    qs.S.length = 0; qs.sum = 0;
+    if (prev !== level) Bus.emit('quality', { level, prev, mode: Q.mode, why: why || '' });
+  }
+  function setQualityMode(m, boot) {
+    Q.mode = QUAL[m] ? m : 'auto';
+    qs.changedAt = performance.now();
+    qs.block = {}; qs.upAt = 0;
+    let lv = Q.mode;
+    if (Q.mode === 'auto') {
+      lv = Q.level;
+      if (boot) { try { const s = localStorage.getItem(AUTO_KEY); if (QUAL[s]) lv = s; } catch (e) { /* ignore */ } }
+    }
+    applyQuality(lv, boot ? 'boot' : 'setting');
+  }
+  W.setQuality = (m) => Settings.set('quality', QUAL[m] ? m : 'auto');
+  /** real frame timing -> fps; in 'auto' steps high -> medium (< 50 fps) -> low (< 35 fps), back up only with headroom */
+  function qualityTick() {
+    const now = performance.now();
+    const dt = now - qs.last;
+    qs.last = now;
+    if (!qs.t0) qs.t0 = now;
+    if (document.hidden || !(dt > 0) || dt > 250 || now - qs.t0 < 3000) return;
+    const S = qs.S;
+    S.push(now, dt);
+    qs.sum += dt;
+    while (S.length > 2 && now - S[0] > 3000) { qs.sum -= S[1]; S.splice(0, 2); }
+    const n = S.length / 2;
+    if (n < 20) return;
+    const fps = (1000 * n) / qs.sum;
+    Q.fps = Math.round(fps);
+    if (Q.mode !== 'auto' || now - S[0] < 2600 || now - qs.changedAt < 8000) return;
+    const i = LEVELS.indexOf(Q.level);
+    let to = null;
+    if ((i === 0 && fps < 50) || (i === 1 && fps < 35)) {
+      to = LEVELS[i + 1];
+      // just stepped up and could not hold it: keep away from that level for a while (doubles each time)
+      if (qs.upAt && now - qs.upAt < 30000) { qs.block[Q.level] = now + qs.blockLen; qs.blockLen = Math.min(600000, qs.blockLen * 2); }
+      qs.upAt = 0;
+    } else if (i > 0 && fps >= 57 && now - qs.changedAt > 15000 && now >= (qs.block[LEVELS[i - 1]] || 0)) {
+      to = LEVELS[i - 1];
+      qs.upAt = now;
+    }
+    if (!to) return;
+    qs.changedAt = now;
+    applyQuality(to, 'auto');
+    try { localStorage.setItem(AUTO_KEY, to); } catch (e) { /* ignore */ }
+  }
+  // ---- render helpers shared by all levels
+  const _frus = new THREE.Frustum(), _pv = new THREE.Matrix4(), _es = new THREE.Sphere(new V3(), 1);
+  /** Earth (+ rings/orbiting machines) inside the view frustum and bigger than ~1.5 px? Machines use it for animation LOD. */
+  function earthOnScreen() {
+    const camera = W.camera;
+    camera.updateMatrixWorld();
+    _pv.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    _frus.setFromProjectionMatrix(_pv);
+    _es.radius = R * 1.9;
+    if (!_frus.intersectsSphere(_es)) { W.earthPx = 0; return false; }
+    const d = Math.max(1e-3, camera.position.length());
+    W.earthPx = (R / (d * Math.tan((camera.fov * DEG) / 2))) * (innerHeight / 2);
+    return W.earthPx > 1.5;
+  }
+  W.earthPx = 999;
+  W.frustum = _frus;
+  /** shadow map: re-render every Nth frame (level) and only while the Earth region is visible */
+  function shadowPolicy() {
+    const r = W.renderer, sm = r.shadowMap;
+    qs.frame++;
+    sm.autoUpdate = false;
+    if (!sm.enabled) { qs.stale = true; return; }
+    if (!W.earthVisible) { qs.stale = true; return; }
+    const every = QS.has('perf') && QS.get('shadowevery') ? parseInt(QS.get('shadowevery'), 10) || 1 : QUAL[Q.level].shadowEvery;
+    if (qs.stale || qs.frame - qs.lastShadow >= every) { sm.needsUpdate = true; qs.lastShadow = qs.frame; qs.stale = false; }
+  }
+  W.earthVisible = true;
+
+  let perfLive = null;
+  // ---- ?perf=1: average CPU ms per subsystem per frame -> #testout (sim, then a 60-frame bench, then live every 2 s)
+  function perfInit() {
+    const SUBS = [['Economy', 'tick'], ['Tweens', 'update'], ['World', 'update'], ['Machines', 'update'], ['Space', 'update'],
+      ['Interstellar', 'update'], ['FX', 'update'], ['HUD', 'update'], ['World', 'render']];
+    const NS = { Economy, Tweens, World: W, Machines, Space, Interstellar, FX, HUD };
+    const acc = {}, cnt = {};
+    for (const [n, m] of SUBS) {
+      const k = n + '.' + m, ns = NS[n], f = ns && ns[m];
+      if (typeof f !== 'function') continue;
+      acc[k] = 0; cnt[k] = 0;
+      ns[m] = function (...a) { const t0 = performance.now(); try { return f.apply(this, a); } finally { acc[k] += performance.now() - t0; cnt[k]++; } };
+    }
+    const rep = (title, frames) => {
+      const o = {}; let tot = 0;
+      for (const k in acc) { o[k] = +(acc[k] / frames).toFixed(3); tot += acc[k]; }
+      o.total = +(tot / frames).toFixed(3);
+      return title + ' ' + JSON.stringify(o);
+    };
+    const reset = () => { for (const k in acc) { acc[k] = 0; cnt[k] = 0; } };
+    const out = (lines) => { const o = document.getElementById('testout'); if (o) { o.hidden = false; o.textContent = 'PERF\n' + lines.join('\n'); } };
+    let head = [];
+    W.perfReport = () => rep('LIVE per-frame(ms) frames=' + (cnt['World.render'] || 0), Math.max(1, cnt['World.render'] || 1));
+    Bus.on('ready', () => {
+      head = [rep('SIM per-step(ms)', Math.max(1, cnt['Economy.tick'] || 1))];
+      const N = parseInt(QS.get('perfn') || '60', 10);
+      if (N > 0 && window.OF && OF.step) {
+        for (let w = 0; w < 5; w++) { OF.step(1 / 60); W.render(); }
+        reset();
+        const t0 = performance.now();
+        for (let i = 0; i < N; i++) { OF.step(1 / 60); W.render(); }
+        const wall = performance.now() - t0;
+        head.push(rep('BENCH per-frame(ms) N=' + N, N));
+        const st = W.stats();
+        head.push('wall/frame ' + (wall / N).toFixed(2) + ' ms | calls ' + st.calls + ' tris ' + st.triangles + ' | FX ' + FX.count() + ' | mode ' + W.mode + ' | quality ' + JSON.stringify(Q) + ' earthPx ' + Math.round(W.earthPx));
+      }
+      out(head);
+      reset();
+      let live = 0;
+      perfLive = () => { if (++live % 120 === 0) { out(head.concat([W.perfReport() + ' fps ' + Q.fps])); reset(); } };
+    });
   }
 
   // ------------------------------------------------------------ camera system
@@ -3908,7 +4068,7 @@ const World = (() => {
     if (f === 'moon') { mn = 4.5; mx = cam.unlocked ? big : 60; }
     else if (f === 'sun') { mn = 24; mx = big; }
     else if (f === 'system') { mn = 30; mx = Math.max(big, sysDist() * 1.1); }
-    else if (f === 'galaxy') { mn = 25; mx = 1300 * portraitK(); }
+    else if (f === 'galaxy') { mn = 25; mx = (typeof Galaxy !== 'undefined' && Galaxy.maxDistance ? Galaxy.maxDistance : 1300) * portraitK(); }
     else if (B[f]) { const b = B[f]; mn = b.name === 'station' || b.name === 'helios' ? b.R * 1.2 : b.R * 1.45; mx = Math.max(big, b.R * b.view * 2); }
     else if (f === 'base') { mn = 2.5; mx = cam.unlocked ? big : 60; }
     else if (f === 'custom' || f === 'follow') { mn = 2; mx = Math.max(mx, 90); }
@@ -3968,7 +4128,9 @@ const World = (() => {
 
   // ------------------------------------------------------------ public API
   W.init = (container) => {
-    const renderer = (W.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' }));
+    // v2.1: antialias off - everything is drawn into the composer's (non-MSAA) targets and only a fullscreen quad
+    // reaches the canvas, so canvas MSAA never changed a pixel; it only cost a 4x-sample buffer + resolve per frame.
+    const renderer = (W.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' }));
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(innerWidth, innerHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -4033,16 +4195,21 @@ const World = (() => {
     const composer = (W.composer = new EffectComposer(renderer));
     composer.addPass(new RenderPass(scene, camera));
     W.bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.6, 0.42, 0.86);
+    scaleBloom(W.bloom);
     composer.addPass(W.bloom);
     composer.addPass(new OutputPass());
     const gc = (W.galaxyComposer = new EffectComposer(renderer));
     gc.addPass(new RenderPass(gal.scene, camera));
     W.galaxyBloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.62, 0.45, 0.62);
+    scaleBloom(W.galaxyBloom);
     gc.addPass(W.galaxyBloom);
     gc.addPass(new OutputPass());
     W.onResize();
     addEventListener('resize', W.onResize);
     applySettings();
+    renderer.shadowMap.autoUpdate = false;
+    setQualityMode(QS.get('quality') || Settings.get('quality'), true);
+    if (QS.has('perf')) perfInit();
 
     Bus.on('load', (e) => {
       W.resetSpots();
@@ -4068,6 +4235,7 @@ const World = (() => {
       if (e.key === 'bloom') setBloom(e.value);
       else if (e.key === 'shadows') setShadows(e.value);
       else if (e.key === 'spin') W.spin = !!e.value;
+      else if (e.key === 'quality') setQualityMode(e.value, false);
     });
     W.setView('earth', true);
     if (QS.has('wreveal')) Bus.on('load', () => Tweens.after(0.3, () => W.reveal(QS.get('wreveal'))));
@@ -4175,10 +4343,11 @@ const World = (() => {
     cam.fly = null; cam.follow = null; ctl.enabled = true;
     W.mode = m;
     const s = modeCam[m];
+    if (typeof Galaxy !== 'undefined') { if (m === 'galaxy' && Galaxy.enter) Galaxy.enter(W); else if (m !== 'galaxy' && Galaxy.leave) Galaxy.leave(W); }
     if (m === 'galaxy') {
       cam.focus = 'galaxy';
       const tgt = s ? s.target.clone() : new V3();
-      const pos = s ? s.pos.clone() : GAL_CAM.clone().multiplyScalar(portraitK());
+      const pos = s ? s.pos.clone() : (typeof Galaxy !== 'undefined' && Galaxy.defaultCam ? Galaxy.defaultCam.clone() : GAL_CAM.clone()).multiplyScalar(portraitK());
       applyLimits();
       ctl.target.copy(tgt);
       if (animate) {
@@ -4243,15 +4412,20 @@ const World = (() => {
     sky.position.copy(camera.position);
     stars.position.copy(camera.position);
     starMat.uniforms.uTime.value = t;
+    W.earthVisible = W.mode !== 'galaxy' && earthOnScreen();
   };
   W.render = () => {
+    qualityTick();
+    if (perfLive) perfLive();
     if (W.mode === 'galaxy') {
+      qs.stale = true;
       gal.neb.position.copy(W.camera.position);
       W.galaxyComposer.render();
       return;
     }
     sky.position.copy(W.camera.position);
     stars.position.copy(W.camera.position);
+    shadowPolicy();
     W.composer.render();
   };
   /** debug: draw calls / triangles of one full composed frame (incl. shadow + bloom passes) */
@@ -4261,12 +4435,794 @@ const World = (() => {
     const r = W.renderer;
     r.info.autoReset = false;
     r.info.reset();
+    if (W.mode !== 'galaxy') r.shadowMap.needsUpdate = true;
     (W.mode === 'galaxy' ? W.galaxyComposer : W.composer).render();
     const out = { calls: r.info.render.calls, triangles: r.info.render.triangles, ...W.info };
     r.info.autoReset = true;
     return out;
   };
   return W;
+})();
+
+// ===== 12_galaxy (part) =====
+// =====================================================================
+// SPACE FOUNDRY v2.1 - 12_galaxy.js  (owner: galaxy agent)
+// Procedural barred spiral galaxy behind the interstellar star map (World galaxy mode).
+// Hooks called by 10_world.js: Galaxy.build(gal, W), update(dt, t, camera), enter(W), leave(W),
+// Galaxy.maxDistance, Galaxy.defaultCam. Extras: Galaxy.overview(), Galaxy.home(), Galaxy.farK
+// (0 = local neighbourhood view .. 1 = whole galaxy in view; Interstellar hides its star markers when far).
+// Layout: Sol stays at the origin (local star map, 6 units/ly, plane XZ). The galactic centre CEN lies
+// DSOL units away in -Z, disc radius RG, so Sol sits on the Local Arm about two thirds of the way out.
+// Zooming out drifts the orbit target from Sol toward the centre so the whole spiral ends up framed.
+// Look (all generated at load, no image files): one GPU-baked disc texture (diffuse light, bar, bulge,
+// 2 major + 2 minor log-spiral arms, dust lanes, star-forming haze; 2048^2, mipmapped, baked once),
+// ~150k star points (soft additive sprites, light-conserving size clamp), ~2.7k pink star-forming knots,
+// ~15k dust clouds (darkening blend), bulge/core glow sprites, a companion dwarf + an irregular cloud,
+// camera-locked far field stars and a "You are here" marker. About 12 draw calls in total.
+// Quality: medium/low draw a representative prefix of the (shuffled) stars and dust with proportionally
+// larger sprites, so the total light, the spiral, the dust and the glow look the same.
+// =====================================================================
+const Galaxy = (() => {
+  const V3 = THREE.Vector3;
+  const DEG = Math.PI / 180;
+  const RG = 3000;                        // disc radius (scene units)
+  const DSOL = 1900;                      // Sol -> galactic centre
+  const CEN = new V3(0, 0, -DSOL);        // galactic centre in galaxy-scene coords
+  const HALF = 1.22;                      // half-size of the baked disc plane, in RG
+  const B = 0.235;                        // log-spiral b = tan(pitch ~13 deg)
+  const R0 = 0.115;                       // arm root radius (bar ends), in RG
+  const SOL_R = DSOL / RG, SOL_TH = Math.PI / 2;
+  const DEF = { d: 1100, el: 21 * DEG, az: -0.1 };   // first view: neighbourhood + arms + bulge beyond
+  const OVR = { d: 9000, el: 72 * DEG, az: 0.18 };   // overview: the whole spiral
+  const POSES = { home: DEF, far: OVR, mid: { d: 3600, el: 42 * DEG, az: 0.3 }, top: { d: 10200, el: 89 * DEG, az: 0 },
+    edge: { d: 7600, el: 5 * DEG, az: 0.9 }, inside: { d: 260, el: 9 * DEG, az: 0.5 } };
+  const N_STARS = 150000, N_DUST = 15000;
+
+  const GA = { maxDistance: 11500, defaultCam: new V3(), farK: 0, debug: null };
+  const S = { ok: false, W: null, gal: null, disc: null, level: '', fly: null, camSaved: null, lastT: 0,
+    stars: null, dust: null, neb: null, here: null, farPts: null, bgMat: null, nStars: 0, nDust: 0 };
+  const U = {                              // uniforms shared by every galaxy material
+    uScale: { value: 600 }, uBubR: { value: 200 }, uBubK: { value: 0.2 }, uPR: { value: 1 }, uFar: { value: 0 },
+  };
+  const _v = new V3(), _v2 = new V3(), _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _db = new THREE.Vector2();
+
+  const offsetFor = (o, k, out) => out.set(Math.sin(o.az) * Math.cos(o.el), Math.sin(o.el), Math.cos(o.az) * Math.cos(o.el)).multiplyScalar(o.d * k);
+  offsetFor(DEF, 1, GA.defaultCam);
+  /** orbit-target drift: 0 = Sol, 1 = galactic centre, by zoom distance */
+  const driftK = (d) => 1 - Math.exp(-Math.max(0, d - 450) / 3000);
+  const driftTarget = (d, out) => out.copy(CEN).multiplyScalar(driftK(d));
+  const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const portraitK = () => { const a = S.W ? S.W.camera.aspect : 1.6; return a < 1 ? Math.min(2.2, 1 / Math.max(0.45, a)) : 1; };
+  function qLevel() {
+    const dq = QS.get('gq');                                   // debug override: ?gq=low|medium|high
+    if (dq === 'low' || dq === 'medium' || dq === 'high') return dq;
+    const q = typeof World !== 'undefined' && World.quality && World.quality.level;
+    if (q === 'low' || q === 'medium' || q === 'high') return q;
+    const s = Settings.get('quality');
+    return s === 'low' || s === 'medium' ? s : 'high';
+  }
+
+  // ------------------------------------------------------------ spiral geometry (shared by bake + particles)
+  const warp = (r, th) => 0.08 * Math.sin(9 * r + 2 * th) + 0.045 * Math.sin(17 * r - 3 * th + 1.3);
+  const psiAt = (r, th) => th + warp(r, th) - Math.log(Math.max(r, 0.004) / R0) / B;
+  const PSI_SOL = psiAt(SOL_R, SOL_TH);
+  const ARMS = [
+    { phi: PSI_SOL + 1.62, w: 1.0, sig: 0.46, rin: R0, rout: 1.0 },             // major arm (inward of Sol)
+    { phi: PSI_SOL + 1.62 + Math.PI, w: 1.0, sig: 0.46, rin: R0, rout: 1.0 },   // major arm (outward of Sol)
+    { phi: PSI_SOL - 0.12, w: 0.66, sig: 0.36, rin: 0.22, rout: 0.95 },         // Local Arm (Sol on its inner flank)
+    { phi: PSI_SOL - 0.12 + Math.PI, w: 0.66, sig: 0.36, rin: 0.22, rout: 0.95 },
+  ];
+  /** galaxy-local angle of the arm (phase phi, psi offset d) at radius r (inverts the warp) */
+  function armTheta(r, phi, d) {
+    const base = phi + d + Math.log(r / R0) / B;
+    let th = base;
+    for (let i = 0; i < 3; i++) th = base - warp(r, th);
+    return th;
+  }
+  const armSig = (a, r) => a.sig * (0.8 + 0.5 * r);
+  let BAR_A = ARMS[0].phi;
+  for (let i = 0; i < 4; i++) BAR_A = ARMS[0].phi - warp(R0, BAR_A);
+
+  // ------------------------------------------------------------ shaders
+  const BAKE_VS = `
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+  const BAKE_FS = `
+    varying vec2 vUv;
+    uniform float uHalf, uB, uR0, uBarA;
+    uniform float uPhi[4], uW[4], uSig[4], uRin[4], uRout[4];
+    #define PI 3.14159265
+    float h12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+    float vn(vec2 p) {
+      vec2 i = floor(p), f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(mix(h12(i), h12(i + vec2(1.0, 0.0)), u.x), mix(h12(i + vec2(0.0, 1.0)), h12(i + vec2(1.0, 1.0)), u.x), u.y);
+    }
+    float fbm(vec2 p) {
+      float s = 0.0, a = 0.5;
+      mat2 m = mat2(1.6, 1.2, -1.2, 1.6);
+      for (int i = 0; i < 6; i++) { s += a * vn(p); p = m * p + 3.1; a *= 0.5; }
+      return s;
+    }
+    float ridge(vec2 p) {
+      float s = 0.0, a = 0.55;
+      mat2 m = mat2(1.6, 1.2, -1.2, 1.6);
+      for (int i = 0; i < 5; i++) { float n = 1.0 - abs(vn(p) * 2.0 - 1.0); s += a * n * n * n; p = m * p + 1.7; a *= 0.5; }
+      return s;
+    }
+    float wrapPi(float a) { return a - 2.0 * PI * floor((a + PI) / (2.0 * PI)); }
+    float warpF(float r, float th) { return 0.08 * sin(9.0 * r + 2.0 * th) + 0.045 * sin(17.0 * r - 3.0 * th + 1.3); }
+    void main() {
+      vec2 g = vec2(vUv.x - 0.5, 0.5 - vUv.y) * 2.0 * uHalf;     // galaxy-local (x, z) in disc radii
+      float r = length(g);
+      float th = atan(g.y, g.x);
+      float nA = fbm(g * 7.0), nB = fbm(g * 7.0 + vec2(5.2, 1.3));
+      float psi = th + warpF(r, th) - log(max(r, 0.004) / uR0) / uB + (nA - 0.5) * 0.2;
+      float arms = 0.0, dust = 0.0, knots = 0.0, young = 0.0;
+      for (int k = 0; k < 4; k++) {
+        float d = wrapPi(psi - uPhi[k]);
+        float span = smoothstep(uRin[k] - 0.04, uRin[k] + 0.09, r) * (1.0 - smoothstep(uRout[k] - 0.22, uRout[k], r));
+        float s = uSig[k] * (0.8 + 0.5 * r);
+        float wk = uW[k] * span;
+        arms += wk * exp(-d * d / (s * s));
+        float dd = (d - (0.7 + (nB - 0.5) * 0.5) * s) / (0.24 * s);
+        dust += wk * exp(-dd * dd);
+        float dk = (d - 0.3 * s) / (0.42 * s);
+        knots += wk * exp(-dk * dk);
+        float dy = (d + 0.35 * s) / (0.6 * s);
+        young += wk * exp(-dy * dy);
+      }
+      // bar + bulge + core
+      vec2 bq = vec2(cos(uBarA) * g.x + sin(uBarA) * g.y, -sin(uBarA) * g.x + cos(uBarA) * g.y);
+      float be = length(bq / vec2(uR0 * 1.3, uR0 * 0.36));
+      float bar = exp(-be * be * 1.15);
+      float bulge = exp(-r / 0.045) + 0.3 * exp(-r * r / 0.025);
+      float core = exp(-r / 0.012);
+      // feathers / spurs: noise stretched along steeper spirals (two log-polar samples blended to hide the seam)
+      float lnr = log(max(r, 0.01));
+      float th2 = th < 0.0 ? th + 2.0 * PI : th;
+      float fA = fbm(vec2((th - lnr / 0.55) * 2.4, lnr * 9.0));
+      float fB = fbm(vec2((th2 - lnr / 0.55) * 2.4 + 11.0, lnr * 9.0 + 5.0));
+      float feather = mix(fA, fB, abs(th) / PI);
+      float disc = exp(-r / 0.3);
+      float halo = exp(-r / 0.6);
+      float rim = 1.0 - smoothstep(0.8, 1.07, r + (nB - 0.5) * 0.14);
+      float cl = fbm(g * 21.0 + 7.0);
+      float clump = smoothstep(0.32, 0.78, cl);
+      float fineN = fbm(g * 64.0 + 2.0);
+      vec3 cDisc = mix(vec3(1.0, 0.86, 0.70), vec3(0.74, 0.80, 1.0), smoothstep(0.12, 0.75, r));
+      vec3 cArm = mix(vec3(1.0, 0.93, 0.86), vec3(0.64, 0.75, 1.0), smoothstep(0.16, 0.7, r));
+      vec3 col = vec3(0.0);
+      col += cDisc * (disc * 0.22 + halo * 0.045) * rim;
+      col += cArm * arms * (0.06 + 0.26 * clump + 0.10 * fineN + 0.16 * smoothstep(0.42, 0.75, feather)) * rim * (0.75 + 0.6 * exp(-r / 0.4));
+      col += cArm * smoothstep(0.5, 0.82, feather) * smoothstep(0.02, 0.4, arms) * (1.0 - smoothstep(0.5, 1.0, arms)) * 0.09 * rim * smoothstep(0.18, 0.35, r);
+      col += vec3(0.62, 0.74, 1.0) * young * smoothstep(0.5, 0.85, fbm(g * 30.0 + 4.0)) * 0.16 * rim;
+      col += vec3(1.0, 0.85, 0.62) * (bar * 0.95 + bulge * 0.7) + vec3(1.0, 0.8, 0.5) * core * 1.25;
+      // dust: filaments along the inner arm edges + the bar's leading edges + faint patchy inter-arm dust
+      float fil = ridge(g * 15.0 + vec2(nA, nB) * 1.6);
+      float lane = exp(-pow((abs(bq.y) - uR0 * 0.3) / (uR0 * 0.07), 2.0)) * smoothstep(uR0 * 0.25, uR0 * 0.55, abs(bq.x)) * (1.0 - smoothstep(uR0 * 0.8, uR0 * 1.3, abs(bq.x))) * step(0.0, bq.x * bq.y);
+      float dpatch = smoothstep(0.28, 0.62, fbm(g * 9.0 + 21.0));
+      float dAmt = (dust * 0.95 * (0.25 + 0.75 * dpatch) + lane * 0.45) * (0.2 + 0.95 * fil) + 0.24 * smoothstep(0.55, 0.85, fil) * dpatch * smoothstep(0.1, 0.4, r) * (1.0 - smoothstep(0.7, 1.0, r));
+      dAmt = clamp(dAmt * smoothstep(0.03, 0.12, r), 0.0, 0.9);
+      col = mix(col, col * vec3(0.40, 0.25, 0.16), dAmt);
+      // pink star-forming haze + knots just inside the dust lanes
+      float kn = knots * smoothstep(0.56, 0.86, fbm(g * 46.0 + 13.0)) * rim;
+      col += vec3(1.0, 0.26, 0.46) * kn * 1.05;
+      col += vec3(0.9, 0.35, 0.55) * knots * 0.018 * rim;
+      gl_FragColor = vec4(sqrt(clamp(col, 0.0, 1.0)), 1.0);
+    }`;
+  const DISC_VS = `
+    varying vec2 vUv;
+    varying vec3 vW;
+    void main() {
+      vUv = uv;
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vW = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }`;
+  const DISC_FS = `
+    uniform sampler2D uMap;
+    uniform float uGain, uBubR, uBubK;
+    varying vec2 vUv;
+    varying vec3 vW;
+    void main() {
+      vec3 c = texture2D(uMap, vUv).rgb;
+      c *= c;
+      float bub = mix(uBubK, 1.0, smoothstep(uBubR * 0.4, uBubR * 1.5, length(vW)));
+      gl_FragColor = vec4(c * (uGain * bub), 1.0);
+    }`;
+  // stars / knots: world-size soft sprites; below uMinPx the sprite stays uMinPx wide and dims (light-conserving)
+  const PTS_VS = `
+    attribute vec3 aColor;
+    attribute float aSize;
+    uniform float uScale, uSizeK, uMinPx, uMaxPx, uBubR, uBubK, uNear, uGain;
+    varying vec3 vCol;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vec4 mv = viewMatrix * wp;
+      gl_Position = projectionMatrix * mv;
+      float dist = max(-mv.z, 0.01);
+      float px = aSize * uSizeK * uScale / dist;
+      float k = 1.0;
+      if (px < uMinPx) { k = px * px / (uMinPx * uMinPx); px = uMinPx; }
+      px = min(px, uMaxPx);
+      float bub = mix(uBubK, 1.0, smoothstep(uBubR * 0.4, uBubR * 1.5, length(wp.xyz)));
+      float nf = smoothstep(uNear * 0.25, uNear, dist);
+      vCol = aColor * (k * bub * nf * uGain);
+      gl_PointSize = px;
+      if (vCol.r + vCol.g + vCol.b < 0.0004) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    }`;
+  const PTS_FS = `
+    uniform float uSharp;
+    varying vec3 vCol;
+    void main() {
+      vec2 p = gl_PointCoord * 2.0 - 1.0;
+      float r2 = dot(p, p);
+      if (r2 > 1.0) discard;
+      float a = exp(-r2 * 4.0) * (1.0 - r2) + uSharp * exp(-r2 * 26.0);
+      gl_FragColor = vec4(vCol * a, 1.0);
+    }`;
+  const DUST_VS = `
+    attribute float aSize;
+    attribute float aAlpha;
+    uniform float uScale, uSizeK, uMinPx, uMaxPx, uBubR, uBubK, uNear;
+    varying float vA;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vec4 mv = viewMatrix * wp;
+      gl_Position = projectionMatrix * mv;
+      float dist = max(-mv.z, 0.01);
+      float px = aSize * uSizeK * uScale / dist;
+      float k = 1.0;
+      if (px < uMinPx) { k = px * px / (uMinPx * uMinPx); px = uMinPx; }
+      px = min(px, uMaxPx);
+      float bub = mix(uBubK * 0.5, 1.0, smoothstep(uBubR * 0.4, uBubR * 1.5, length(wp.xyz)));
+      float nf = smoothstep(uNear * 0.3, uNear, dist);
+      vA = aAlpha * k * bub * nf;
+      gl_PointSize = px;
+      if (vA < 0.004) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    }`;
+  const DUST_FS = `
+    uniform vec3 uCol;
+    varying float vA;
+    void main() {
+      vec2 p = gl_PointCoord * 2.0 - 1.0;
+      float r2 = dot(p, p);
+      if (r2 > 1.0) discard;
+      float a = exp(-r2 * 3.2) * (1.0 - r2);
+      gl_FragColor = vec4(uCol, vA * a);
+    }`;
+  const FAR_VS = `
+    attribute vec3 aColor;
+    attribute float aSize;
+    uniform float uPR;
+    varying vec3 vCol;
+    void main() {
+      vec3 d = (viewMatrix * vec4(position, 0.0)).xyz;
+      gl_Position = projectionMatrix * vec4(d * 30000.0, 1.0);
+      vCol = aColor;
+      gl_PointSize = aSize * uPR;
+    }`;
+  const FAR_FS = `
+    varying vec3 vCol;
+    void main() {
+      float d = length(gl_PointCoord - 0.5);
+      float a = 1.0 - smoothstep(0.05, 0.5, d);
+      gl_FragColor = vec4(vCol * a * a, 1.0);
+    }`;
+  const BG_VS = `
+    varying vec3 vDir;
+    void main() { vDir = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+  const BG_FS = `
+    uniform float uFar;
+    varying vec3 vDir;
+    void main() {
+      vec3 d = normalize(vDir);
+      float g = 0.5 + 0.5 * d.y;
+      vec3 col = mix(vec3(0.0011, 0.0014, 0.0036), vec3(0.0026, 0.0030, 0.0070), g);
+      col += vec3(0.0030, 0.0018, 0.0042) * (0.5 + 0.5 * sin(d.x * 3.1 + d.z * 2.3 + sin(d.y * 4.0 + d.x * 2.0)));
+      col += vec3(0.006, 0.005, 0.008) * exp(-d.y * d.y * 40.0) * (1.0 - uFar);
+      gl_FragColor = vec4(col, 1.0);
+    }`;
+
+  // ------------------------------------------------------------ build
+  function bakeDisc(renderer) {
+    const N = 2048;
+    const rt = new THREE.WebGLRenderTarget(N, N, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
+      depthBuffer: false, stencilBuffer: false });
+    rt.texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    const mat = new THREE.ShaderMaterial({ vertexShader: BAKE_VS, fragmentShader: BAKE_FS, depthTest: false, depthWrite: false,
+      uniforms: { uHalf: { value: HALF }, uB: { value: B }, uR0: { value: R0 }, uBarA: { value: BAR_A },
+        uPhi: { value: ARMS.map((a) => a.phi) }, uW: { value: ARMS.map((a) => a.w) }, uSig: { value: ARMS.map((a) => a.sig) },
+        uRin: { value: ARMS.map((a) => a.rin) }, uRout: { value: ARMS.map((a) => a.rout) } } });
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+    quad.frustumCulled = false;
+    const sc = new THREE.Scene();
+    sc.add(quad);
+    const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const prev = renderer.getRenderTarget(), ac = renderer.autoClear;
+    renderer.autoClear = true;
+    renderer.setRenderTarget(rt);
+    renderer.render(sc, cam);
+    renderer.setRenderTarget(prev);
+    renderer.autoClear = ac;
+    mat.dispose();
+    quad.geometry.dispose();
+    return rt;
+  }
+  function glowTex(stops) {
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 256;
+    const x = cv.getContext('2d');
+    const g = x.createRadialGradient(128, 128, 0, 128, 128, 128);
+    for (const [o, a] of stops) g.addColorStop(o, `rgba(255,255,255,${a})`);
+    x.fillStyle = g;
+    x.fillRect(0, 0, 256, 256);
+    const t = new THREE.CanvasTexture(cv);
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }
+  function ptsMat(extra, fs = PTS_FS, vs = PTS_VS, blending = THREE.AdditiveBlending) {
+    return new THREE.ShaderMaterial({ vertexShader: vs, fragmentShader: fs, transparent: true, depthWrite: false, blending,
+      uniforms: Object.assign({ uScale: U.uScale, uBubR: U.uBubR, uBubK: U.uBubK, uSizeK: { value: 1 } }, extra) });
+  }
+  function shuffledSlots(n, rnd) {
+    const p = new Uint32Array(n);
+    for (let i = 0; i < n; i++) p[i] = i;
+    for (let i = n - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = p[i]; p[i] = p[j]; p[j] = t; }
+    return p;
+  }
+
+  function buildStars() {
+    const rnd = mulberry32(20261203);
+    const gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(TAU * rnd());
+    const n = N_STARS, slot = shuffledSlots(n, rnd);
+    const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), size = new Float32Array(n);
+    let i = 0;
+    const put = (x, y, z, c, lum, s) => {
+      if (i >= n) return false;
+      const j = slot[i++];
+      pos[j * 3] = x; pos[j * 3 + 1] = y; pos[j * 3 + 2] = z;
+      col[j * 3] = c[0] * lum; col[j * 3 + 1] = c[1] * lum; col[j * 3 + 2] = c[2] * lum;
+      size[j] = s;
+      return true;
+    };
+    const pickC = (pal) => pal[Math.floor(rnd() * pal.length)];
+    const giant = (s0, s1) => s0 + (s1 - s0) * Math.pow(rnd(), 9);
+    const WARM = [[1, 0.82, 0.58], [1, 0.9, 0.74], [1, 0.74, 0.48], [1, 0.95, 0.85]];
+    const BLUE = [[0.72, 0.82, 1], [0.86, 0.91, 1], [1, 0.97, 0.92], [0.62, 0.74, 1]];
+    const FIELD = [[1, 0.93, 0.82], [1, 0.84, 0.68], [0.9, 0.92, 1], [1, 0.72, 0.52], [1, 1, 1]];
+    const armPick = () => { const tot = ARMS.reduce((s, a) => s + a.w * (a.rout - a.rin), 0); let u = rnd() * tot; for (const a of ARMS) { u -= a.w * (a.rout - a.rin); if (u <= 0) return a; } return ARMS[0]; };
+    const armR = (a) => { for (let k = 0; k < 20; k++) { const r = a.rin + rnd() * (a.rout - a.rin); if (rnd() < Math.exp(-(r - a.rin) / 0.5) * (r > a.rout - 0.15 ? (a.rout - r) / 0.15 : 1)) return r; } return a.rin + 0.2; };
+    const onArm = (a, r, d, out) => { const th = armTheta(r, a.phi, d); out.x = Math.cos(th) * r * RG; out.z = Math.sin(th) * r * RG; return out; };
+    const tmp = { x: 0, z: 0 };
+    const cb = Math.cos(BAR_A), sb = Math.sin(BAR_A);
+    // 1) bulge spheroid (12%)
+    for (let k = 0, m = n * 0.12; k < m; k++) {
+      const sc = 0.035 * RG * (0.45 + Math.pow(rnd(), 2) * 1.6);
+      put(gauss() * sc, gauss() * sc * 0.62, gauss() * sc, pickC(WARM), 0.5 + rnd() * 0.3, giant(2.4, 9));
+    }
+    // 2) bar (10%)
+    for (let k = 0, m = n * 0.1; k < m; k++) {
+      const u = clamp(gauss() * 0.5, -1.15, 1.15) * R0 * RG, v = gauss() * R0 * RG * 0.17, y = gauss() * 42;
+      put(u * cb - v * sb, y, u * sb + v * cb, pickC(WARM), 0.5 + rnd() * 0.35, giant(2.4, 8));
+    }
+    // 3) spiral arms: smooth part + star clouds (40%)
+    const clouds = [];
+    for (let k = 0; k < 760; k++) {
+      const a = armPick(), r = armR(a), s = armSig(a, r);
+      onArm(a, r, gauss() * s * 0.45, tmp);
+      clouds.push({ x: tmp.x, z: tmp.z, rad: 25 + rnd() * 75 + r * 40, r });
+    }
+    for (let k = 0, m = n * 0.4; k < m; k++) {
+      const c = rnd() < 0.55 ? clouds[Math.floor(rnd() * clouds.length)] : null;
+      let r;
+      if (c) { tmp.x = c.x + gauss() * c.rad; tmp.z = c.z + gauss() * c.rad; r = c.r; }
+      else { const a = armPick(); r = armR(a); onArm(a, r, gauss() * armSig(a, r) * 0.62, tmp); }
+      const col0 = r > 0.3 ? pickC(BLUE) : (rnd() < 0.5 ? pickC(WARM) : pickC(BLUE));
+      put(tmp.x, gauss() * (16 + r * 22), tmp.z, col0, 0.55 + rnd() * 0.55, giant(2.2, 11));
+    }
+    // 4) young blue associations just outside the arm centres (5%)
+    for (let k = 0, m = n * 0.05; k < m;) {
+      const a = armPick(), r = Math.max(0.2, armR(a)), s = armSig(a, r);
+      onArm(a, r, -0.35 * s + gauss() * s * 0.25, tmp);
+      const cnt = 5 + Math.floor(rnd() * 16), rad = 8 + rnd() * 26;
+      for (let q = 0; q < cnt && k < m; q++, k++) put(tmp.x + gauss() * rad, gauss() * 9, tmp.z + gauss() * rad, pickC(BLUE), 1.2 + rnd() * 1.2, giant(3.2, 12));
+    }
+    // 5) disc field stars (27%)
+    for (let k = 0, m = n * 0.27; k < m; k++) {
+      let r = -0.26 * Math.log((1 - rnd()) * (1 - rnd()));
+      if (r > 1.08) r = rnd() * 1.08;
+      const th = rnd() * TAU;
+      put(Math.cos(th) * r * RG, gauss() * (26 + r * 50), Math.sin(th) * r * RG, pickC(FIELD), 0.32 + rnd() * 0.45, giant(2.0, 8));
+    }
+    // 6) halo + globular clusters (3.5%)
+    for (let k = 0, m = n * 0.02; k < m; k++) {
+      _v.set(gauss(), gauss() * 0.8, gauss()).normalize().multiplyScalar((0.12 + Math.pow(rnd(), 0.6) * 1.0) * RG);
+      put(_v.x, _v.y, _v.z, pickC(WARM), 0.28 + rnd() * 0.3, 2.2);
+    }
+    for (let g = 0; g < 48; g++) {
+      _v.set(gauss(), gauss() * 0.7, gauss()).normalize().multiplyScalar((0.1 + Math.pow(rnd(), 0.8) * 0.7) * RG);
+      const sc = 6 + rnd() * 10;
+      for (let q = 0; q < 110; q++) put(_v.x + gauss() * sc, _v.y + gauss() * sc, _v.z + gauss() * sc, [1, 0.88, 0.7], 0.7 + rnd() * 0.4, 2.4);
+    }
+    // 7) companion dwarf elliptical + an irregular cloud (beyond the rim)
+    const cA = SOL_TH + 2.35, cB = SOL_TH - 2.05;
+    S.compA = new V3(Math.cos(cA) * 1.36 * RG, 260, Math.sin(cA) * 1.36 * RG);
+    S.compB = new V3(Math.cos(cB) * 1.22 * RG, -190, Math.sin(cB) * 1.22 * RG);
+    for (let k = 0; k < 2600; k++) {
+      const sc = 0.45 + Math.pow(rnd(), 2) * 1.3;
+      put(S.compA.x + gauss() * 90 * sc, S.compA.y + gauss() * 55 * sc, S.compA.z + gauss() * 70 * sc, pickC(WARM), 0.55 + rnd() * 0.35, giant(2.4, 7));
+    }
+    const sub = [[0, 0, 70], [110, 40, 55], [-70, 90, 45]];
+    for (let k = 0; k < 1700; k++) {
+      const s = sub[k % 3];
+      put(S.compB.x + s[0] + gauss() * s[2], S.compB.y + gauss() * 30, S.compB.z + s[1] + gauss() * s[2], rnd() < 0.15 ? [1, 0.4, 0.6] : pickC(BLUE), 0.6 + rnd() * 0.6, giant(2.4, 8));
+    }
+    // fill any remainder with disc field stars
+    while (i < n) {
+      const r = rnd() * 1.0, th = rnd() * TAU;
+      put(Math.cos(th) * r * RG, gauss() * 40, Math.sin(th) * r * RG, pickC(FIELD), 0.3, 2.2);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('aColor', new THREE.BufferAttribute(col, 3));
+    g.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+    g.boundingSphere = new THREE.Sphere(new V3(), RG * 1.6);
+    const mat = ptsMat({ uMinPx: { value: 1.7 }, uMaxPx: { value: 7 }, uNear: { value: 30 }, uGain: { value: 1 }, uSharp: { value: 0.55 } });
+    const p = new THREE.Points(g, mat);
+    p.frustumCulled = false;
+    p.renderOrder = -6;
+    S.nStars = n;
+    return p;
+  }
+  function buildKnots() {
+    const rnd = mulberry32(911);
+    const gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(TAU * rnd());
+    const P = [], C = [], Z = [];
+    const tmp = { x: 0, z: 0 };
+    for (let k = 0; k < 720; k++) {
+      const a = ARMS[k % 4 < 2 ? k % 2 : (rnd() < 0.5 ? 2 : 3)];
+      const r = a.rin + 0.04 + Math.pow(rnd(), 1.1) * (a.rout - a.rin - 0.16), s = armSig(a, r);
+      const th = armTheta(r, a.phi, 0.28 * s + gauss() * s * 0.4);
+      tmp.x = Math.cos(th) * r * RG; tmp.z = Math.sin(th) * r * RG;
+      const cnt = 2 + Math.floor(rnd() * 6), rad = 5 + rnd() * 18;
+      for (let q = 0; q < cnt; q++) {
+        P.push(tmp.x + gauss() * rad, gauss() * 5, tmp.z + gauss() * rad);
+        const blue = rnd() < 0.2, lum = blue ? 0.7 + rnd() * 0.5 : 0.45 + rnd() * 0.55;
+        const c = blue ? [0.7, 0.82, 1] : [1, 0.28 + rnd() * 0.14, 0.46 + rnd() * 0.14];
+        C.push(c[0] * lum, c[1] * lum, c[2] * lum);
+        Z.push(blue ? 3 + rnd() * 4 : 5 + rnd() * 11);
+      }
+      if (rnd() < 0.25) { P.push(tmp.x, 0, tmp.z); C.push(0.16, 0.045, 0.075); Z.push(30 + rnd() * 30); }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+    g.setAttribute('aColor', new THREE.Float32BufferAttribute(C, 3));
+    g.setAttribute('aSize', new THREE.Float32BufferAttribute(Z, 1));
+    const mat = ptsMat({ uMinPx: { value: 1.7 }, uMaxPx: { value: 16 }, uNear: { value: 90 }, uGain: { value: 1 }, uSharp: { value: 0.3 } });
+    const p = new THREE.Points(g, mat);
+    p.frustumCulled = false;
+    p.renderOrder = -5;
+    return p;
+  }
+  function buildDust() {
+    const rnd = mulberry32(4242);
+    const gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(TAU * rnd());
+    const n = N_DUST, slot = shuffledSlots(n, rnd);
+    const pos = new Float32Array(n * 3), size = new Float32Array(n), al = new Float32Array(n);
+    let i = 0;
+    const put = (x, y, z, s, a) => { if (i >= n) return; const j = slot[i++]; pos[j * 3] = x; pos[j * 3 + 1] = y; pos[j * 3 + 2] = z; size[j] = s; al[j] = a; };
+    const cb = Math.cos(BAR_A), sb = Math.sin(BAR_A);
+    // filaments along the inner edges of the arms
+    while (i < n * 0.82) {
+      const a = ARMS[Math.floor(rnd() * 4)];
+      const r0 = a.rin + 0.03 + rnd() * (a.rout - a.rin - 0.12);
+      const len = 6 + Math.floor(rnd() * 16), dr = (0.004 + rnd() * 0.01) * (rnd() < 0.5 ? -1 : 1);
+      let dOff = 0.72 + gauss() * 0.12;
+      const wk = a.w > 0.9 ? 1 : 0.75;
+      for (let q = 0; q < len; q++) {
+        const r = r0 + dr * q;
+        if (r < a.rin || r > a.rout - 0.04) break;
+        const s = armSig(a, r);
+        dOff += gauss() * 0.05;
+        const th = armTheta(r, a.phi, dOff * s);
+        put(Math.cos(th) * r * RG + gauss() * 10, gauss() * 7, Math.sin(th) * r * RG + gauss() * 10, 26 + rnd() * 46 + r * 26, (0.16 + rnd() * 0.24) * wk);
+      }
+    }
+    // bar lanes on the leading edges
+    for (let k = 0; k < n * 0.08; k++) {
+      const side = rnd() < 0.5 ? 1 : -1;
+      const u = side * (0.3 + rnd() * 0.9) * R0 * RG, v = side * (0.3 + gauss() * 0.04) * R0 * RG;
+      put(u * cb - v * sb, gauss() * 5, u * sb + v * cb, 18 + rnd() * 26, 0.22 + rnd() * 0.2);
+    }
+    // patchy inter-arm dust
+    while (i < n) {
+      const r = 0.12 + Math.pow(rnd(), 0.8) * 0.8, th = rnd() * TAU;
+      put(Math.cos(th) * r * RG, gauss() * 12, Math.sin(th) * r * RG, 40 + rnd() * 60, 0.06 + rnd() * 0.08);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+    g.setAttribute('aAlpha', new THREE.BufferAttribute(al, 1));
+    const mat = ptsMat({ uMinPx: { value: 2.2 }, uMaxPx: { value: 90 }, uNear: { value: 140 }, uCol: { value: new THREE.Color(0.034, 0.021, 0.014) } },
+      DUST_FS, DUST_VS, THREE.NormalBlending);
+    const p = new THREE.Points(g, mat);
+    p.frustumCulled = false;
+    p.renderOrder = -7;
+    S.nDust = n;
+    return p;
+  }
+  function buildFarStars() {
+    const rnd = mulberry32(77031);
+    const n = 6000, pos = new Float32Array(n * 3), col = new Float32Array(n * 3), size = new Float32Array(n);
+    const tints = [[1, 1, 1], [0.82, 0.88, 1], [1, 0.9, 0.76], [0.76, 0.84, 1], [1, 0.8, 0.9]];
+    for (let i = 0; i < n; i++) {
+      _v.set(rnd() * 2 - 1, rnd() * 2 - 1, rnd() * 2 - 1);
+      if (_v.lengthSq() < 1e-4) _v.set(0, 1, 0);
+      _v.normalize().toArray(pos, i * 3);
+      const big = Math.pow(rnd(), 7), t = tints[Math.floor(rnd() * tints.length)], l = 0.12 + Math.pow(rnd(), 2.5) * 0.55 + big * 0.5;
+      col[i * 3] = t[0] * l; col[i * 3 + 1] = t[1] * l; col[i * 3 + 2] = t[2] * l;
+      size[i] = 1.1 + big * 2.6 + rnd() * 0.6;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('aColor', new THREE.BufferAttribute(col, 3));
+    g.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+    const p = new THREE.Points(g, new THREE.ShaderMaterial({ vertexShader: FAR_VS, fragmentShader: FAR_FS, transparent: true, depthWrite: false,
+      blending: THREE.AdditiveBlending, uniforms: { uPR: U.uPR } }));
+    p.frustumCulled = false;
+    p.renderOrder = -9;
+    return p;
+  }
+  function labelTex() {
+    const cv = document.createElement('canvas');
+    cv.width = 640; cv.height = 180;
+    const x = cv.getContext('2d');
+    x.textAlign = 'center';
+    x.textBaseline = 'middle';
+    x.font = '800 60px "Segoe UI", system-ui, sans-serif';
+    x.shadowColor = 'rgba(0,0,0,0.85)';
+    x.shadowBlur = 14;
+    x.fillStyle = '#fff3d2';
+    x.fillText('YOU ARE HERE', 320, 62);
+    x.font = '600 38px "Segoe UI", system-ui, sans-serif';
+    x.fillStyle = '#ffd27a';
+    x.fillText('Sol · Local Arm', 320, 132);
+    const t = new THREE.CanvasTexture(cv);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    return t;
+  }
+  function buildHere() {
+    const g = new THREE.Group();
+    g.name = 'galaxy-you-are-here';
+    const mk = (geo, color, opacity) => {
+      const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(1.5), transparent: true, opacity,
+        blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, side: THREE.DoubleSide }));
+      m.renderOrder = 20;
+      return m;
+    };
+    const ring = mk(new THREE.RingGeometry(0.82, 1, 96).rotateX(-Math.PI / 2), '#ffcf4a', 0.95);
+    const ring2 = mk(new THREE.RingGeometry(1.42, 1.5, 96).rotateX(-Math.PI / 2), '#66e3ff', 0.55);
+    const fill = mk(new THREE.CircleGeometry(0.82, 64).rotateX(-Math.PI / 2), '#ffcf4a', 0.1);
+    const beam = mk(new THREE.PlaneGeometry(0.035, 1).translate(0, 0.5, 0), '#ffe3a0', 0.8);
+    const lbl = new THREE.Sprite(new THREE.SpriteMaterial({ map: labelTex(), transparent: true, depthWrite: false, depthTest: false }));
+    lbl.center.set(0.5, 0);
+    lbl.renderOrder = 21;
+    g.add(fill, ring, ring2, beam, lbl);
+    g.userData = { ring, ring2, fill, beam, lbl, mats: [ring.material, ring2.material, fill.material, beam.material, lbl.material], base: [0.85, 0.55, 0.04, 0.7, 1] };
+    g.visible = false;
+    return g;
+  }
+
+  GA.build = (gal, W) => {
+    const t0 = performance.now();
+    try {
+      S.W = W; S.gal = gal;
+      // retire the old local-only backdrop: faint star disc hidden, nebula sphere restyled as a cheap deep-space gradient
+      if (gal.dust) gal.dust.visible = false;
+      if (gal.neb) {
+        S.bgMat = new THREE.ShaderMaterial({ vertexShader: BG_VS, fragmentShader: BG_FS, side: THREE.BackSide, depthWrite: false, depthTest: false,
+          uniforms: { uFar: U.uFar } });
+        gal.neb.material = S.bgMat;
+      }
+      const disc = (S.disc = new THREE.Group());
+      disc.name = 'spiral-galaxy';
+      disc.position.copy(CEN);
+      gal.scene.add(disc);
+      const rt = (S.rt = bakeDisc(W.renderer));
+      const plane = new THREE.Mesh(new THREE.PlaneGeometry(2 * HALF * RG, 2 * HALF * RG).rotateX(-Math.PI / 2), new THREE.ShaderMaterial({
+        vertexShader: DISC_VS, fragmentShader: DISC_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+        uniforms: { uMap: { value: rt.texture }, uGain: { value: 1 }, uBubR: U.uBubR, uBubK: U.uBubK } }));
+      plane.renderOrder = -8;
+      plane.frustumCulled = false;
+      S.plane = plane;
+      S.dust = buildDust();
+      S.stars = buildStars();
+      S.neb = buildKnots();
+      const soft = glowTex([[0, 1], [0.08, 0.8], [0.22, 0.38], [0.45, 0.12], [0.7, 0.03], [1, 0]]);
+      const sprite = (color, k, w, h) => {
+        const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: soft, color: new THREE.Color(color).multiplyScalar(k), blending: THREE.AdditiveBlending,
+          transparent: true, depthWrite: false }));
+        s.scale.set(w, h, 1);
+        s.renderOrder = -4;
+        return s;
+      };
+      const bulge = sprite('#ffcf9a', 0.42, 0.62 * RG, 0.5 * RG);
+      const core = sprite('#fff0d8', 0.85, 0.12 * RG, 0.1 * RG);
+      const compA = sprite('#ffe8c8', 0.5, 330, 230); compA.position.copy(S.compA);
+      const compB = sprite('#b8ccff', 0.16, 420, 300); compB.position.copy(S.compB);
+      disc.add(plane, S.dust, S.stars, S.neb, bulge, core, compA, compB);
+      S.farPts = buildFarStars();
+      gal.scene.add(S.farPts);
+      S.here = buildHere();
+      gal.scene.add(S.here);
+      applyQuality(qLevel());
+      S.ok = true;
+      GA.debug = S;
+      S.buildMs = Math.round(performance.now() - t0);
+      Bus.on('ready', onReady);
+      Bus.on('settings', (e) => { if (e && e.key === 'quality') applyQuality(qLevel()); });
+    } catch (err) { console.error('[Galaxy.build]', err); S.ok = false; }
+  };
+
+  function applyQuality(lv) {
+    if (!S.stars) return;
+    S.level = lv;
+    const frac = lv === 'low' ? 0.5 : lv === 'medium' ? 0.75 : 1;
+    S.stars.geometry.setDrawRange(0, Math.floor(S.nStars * frac));
+    S.stars.material.uniforms.uSizeK.value = 1 / Math.sqrt(frac);
+    S.dust.geometry.setDrawRange(0, Math.floor(S.nDust * frac));
+    S.dust.material.uniforms.uSizeK.value = 1 / Math.sqrt(frac);
+  }
+
+  // ------------------------------------------------------------ camera: drift, flights, poses
+  function stepFly(dt) {
+    const f = S.fly, ctl = S.W.controls, cam = S.W.camera;
+    f.t += dt;
+    const k = Math.min(1, f.t / f.dur), e = Ease.inOutCubic(k);
+    ctl.target.lerpVectors(f.t0, f.t1, e);
+    const l0 = Math.max(1, f.o0.length()), l1 = Math.max(1, f.o1.length());
+    _v.copy(f.o0).divideScalar(l0);
+    _v2.copy(f.o1).divideScalar(l1);
+    _q.setFromUnitVectors(_v, _v2);
+    _q2.identity().slerp(_q, e);
+    _v.applyQuaternion(_q2);
+    cam.position.copy(ctl.target).addScaledVector(_v, l0 * Math.pow(l1 / l0, e));
+    cam.lookAt(ctl.target);
+    if (k >= 1) { S.fly = null; ctl.enabled = true; }
+  }
+  function flyTo(pose, dur) {
+    const W = S.W, ctl = W.controls;
+    const off = offsetFor(pose, portraitK(), new V3());
+    S.fly = { t: 0, dur, t0: ctl.target.clone(), t1: driftTarget(off.length(), new V3()), o0: W.camera.position.clone().sub(ctl.target), o1: off };
+    ctl.enabled = false;
+  }
+  function poseNow(pose) {
+    const W = S.W, ctl = W.controls;
+    const off = offsetFor(pose, portraitK(), new V3());
+    driftTarget(off.length(), ctl.target);
+    W.camera.position.copy(ctl.target).add(off);
+    W.camera.lookAt(ctl.target);
+    ctl.update();
+  }
+  function go(kind) {
+    if (!S.ok) return;
+    const W = S.W;
+    if (W.mode !== 'galaxy') W.setMode('galaxy');
+    flyTo(kind === 'far' ? OVR : DEF, kind === 'far' ? 2.6 : 2.2);
+  }
+  GA.overview = () => go('far');
+  GA.home = () => go('home');
+  /** debug: ?gbench=1 -> CPU cost of the galaxy hooks + an Overview/Neighbourhood flight check, printed to #testout */
+  function bench() {
+    const W = S.W, out = { buildMs: S.buildMs, level: S.level, stars: S.stars.geometry.drawRange.count, dust: S.dust.geometry.drawRange.count };
+    if (W.mode !== 'galaxy') W.setMode('galaxy');
+    const N = 300;
+    let t0 = performance.now();
+    for (let i = 0; i < N; i++) GA.update(1 / 60, G.time + i / 60, W.camera);
+    out.galaxyUpdateMs = +((performance.now() - t0) / N).toFixed(4);
+    if (typeof Interstellar !== 'undefined') {
+      t0 = performance.now();
+      for (let i = 0; i < N; i++) Interstellar.update(1 / 60, G.time + i / 60);
+      out.interUpdateMs = +((performance.now() - t0) / N).toFixed(4);
+    }
+    const run = (sec) => { for (let i = 0; i < sec * 30; i++) W.update(1 / 30, G.time + i / 30); };
+    GA.overview(); run(3.2);
+    out.overviewDist = Math.round(W.camera.position.distanceTo(W.controls.target));
+    out.overviewTargetToCentre = Math.round(W.controls.target.distanceTo(CEN));
+    out.farK = +GA.farK.toFixed(2);
+    out.hereVisible = S.here.visible;
+    GA.home(); run(3);
+    out.homeDist = Math.round(W.camera.position.distanceTo(W.controls.target));
+    out.homeTargetToSol = Math.round(W.controls.target.length());
+    out.ctlEnabled = W.controls.enabled;
+    out.calls = W.stats ? W.stats().calls : -1;
+    const o = document.getElementById('testout');
+    if (o) { o.hidden = false; o.textContent = 'GBENCH ' + JSON.stringify(out); }
+  }
+  function onReady() {
+    if (QS.has('gbench')) { try { bench(); } catch (err) { console.error('[Galaxy.bench]', err); } return; }
+    // debug/screenshots: ?gview=home|far|mid|top|edge|inside ; ?view=galaxy boots into the real first view
+    const gv = QS.get('gview') || (QS.get('view') === 'galaxy' ? 'home' : null);
+    if (!gv || !POSES[gv] || !S.ok) return;
+    const W = S.W;
+    if (W.mode !== 'galaxy') W.setMode('galaxy');
+    poseNow(POSES[gv]);
+    W.update(0, G.time);
+    W.render();
+  }
+
+  GA.enter = (W) => {
+    if (!S.ok) return;
+    const cam = W.camera;
+    if (!S.camSaved) S.camSaved = { near: cam.near, far: cam.far, zoom: W.controls.zoomSpeed };
+    cam.near = 1;
+    cam.far = 90000;
+    cam.updateProjectionMatrix();
+    W.controls.zoomSpeed = Math.max(S.camSaved.zoom, 2.1);   // ~20 wheel notches from Sol to the whole galaxy
+    S.fly = null;
+  };
+  GA.leave = (W) => {
+    if (S.fly) { S.fly = null; W.controls.enabled = true; }
+    if (S.camSaved) {
+      W.camera.near = S.camSaved.near;
+      W.camera.far = S.camSaved.far;
+      W.camera.updateProjectionMatrix();
+      W.controls.zoomSpeed = S.camSaved.zoom;
+      S.camSaved = null;
+    }
+    if (S.here) S.here.visible = false;
+  };
+
+  GA.update = (dt, t, camera) => {
+    if (!S.ok) return;
+    const W = S.W, ctl = W.controls;
+    const lv = qLevel();
+    if (lv !== S.level) applyQuality(lv);
+    // very slow, gently rocking spin about the centre (Sol keeps its place on the Local Arm)
+    S.disc.rotation.y = 0.2 * Math.sin((t * TAU) / 600);
+    // framing: zooming out drifts the orbit target toward the galactic centre (pan: camera moves with it)
+    if (S.fly) stepFly(dt);
+    else if (ctl.enabled) {
+      const d = camera.position.distanceTo(ctl.target);
+      driftTarget(d, _v).sub(ctl.target).multiplyScalar(1 - Math.exp(-5 * Math.min(dt, 0.1)));
+      if (_v.lengthSq() > 1e-6) { ctl.target.add(_v); camera.position.add(_v); }
+    }
+    const zoom = camera.position.distanceTo(ctl.target);
+    const far = (GA.farK = sstep(1400, 3600, zoom));
+    // per-frame uniforms (sprite scale, local bubble around Sol so the star map stays readable up close)
+    W.renderer.getDrawingBufferSize(_db);
+    U.uScale.value = _db.y / (2 * Math.tan((camera.fov * DEG) / 2));
+    U.uPR.value = W.renderer.getPixelRatio();
+    U.uBubR.value = clamp(zoom * 0.5, 150, 1600);
+    U.uBubK.value = lerp(0.16, 1, sstep(1500, 3800, zoom));
+    U.uFar.value = far;
+    S.neb.material.uniforms.uGain.value = lerp(1, 3.6, far);
+    S.farPts.position.copy(camera.position);
+    if (S.gal.rings) {
+      S.gal.rings.visible = far < 0.98;
+      S.gal.rings.material.opacity = 0.12 * (1 - far);
+    }
+    // "You are here" marker: screen-constant, fades in as the camera pulls away from Sol
+    const h = S.here, dSol = camera.position.length();
+    const a = sstep(1300, 2600, dSol);
+    h.visible = a > 0.01;
+    if (h.visible) {
+      const u = h.userData, sc = dSol * 0.024 * (1 + 0.05 * Math.sin(t * 2.2));
+      u.ring.scale.setScalar(sc);
+      u.fill.scale.setScalar(sc);
+      u.ring2.scale.setScalar(sc * (1 + 0.12 * ((t * 0.6) % 1)));
+      u.beam.scale.set(dSol * 0.05, dSol * 0.075, 1);
+      u.beam.quaternion.copy(camera.quaternion);
+      u.lbl.position.set(0, 1, 0).applyQuaternion(camera.quaternion).multiplyScalar(dSol * 0.077);
+      u.lbl.scale.set(dSol * 0.14, dSol * 0.0394, 1);
+      u.mats.forEach((m, i) => { m.opacity = u.base[i] * a; });
+      u.ring2.material.opacity = u.base[1] * a * (1 - ((t * 0.6) % 1));
+    }
+  };
+  return GA;
 })();
 
 // ===== 20_machines (part) =====
@@ -5557,6 +6513,9 @@ const Machines = (() => {
     tpl.scale = id === 'silo' ? 1 : scaleOf(id);
     tpl.idx = {};
     tpl.order.forEach((n, i) => { tpl.idx[n] = i; });
+    // v2.1 perf: parts that can move each frame (own anim or an animated ancestor); the others only move with the root
+    tpl.dyn = [];
+    tpl.order.forEach((n, i) => { tpl.dyn[i] = i > 0 && (id === 'silo' || !!tpl.parts[n].anim || !!tpl.dyn[tpl.parentIdx[i]]); });
     return (TPLS[id] = tpl);
   }
   function capOf(id) {
@@ -5576,7 +6535,7 @@ const Machines = (() => {
     const bk = key + '|' + parent.uuid;
     let b = batches.get(bk);
     if (b) return b;
-    b = { key: bk, tpl, parent, cap, recs: [], meshes: [], shown: 0 };
+    b = { key: bk, tpl, parent, cap, recs: [], meshes: [], shown: 0, struct: true, always: key === 'silo', sphere: new THREE.Sphere(new THREE.Vector3(), 1) };
     tpl.order.forEach((name, pi) => {
       for (const { geo, mat } of tpl.parts[name].meshes) {
         const im = new THREE.InstancedMesh(geo, mat, cap);
@@ -5585,7 +6544,10 @@ const Machines = (() => {
         im.instanceColor.setUsage(THREE.DynamicDrawUsage);
         im.count = 0;
         im.visible = false;
-        im.frustumCulled = false;
+        // v2.1 perf: conservative parent-local bounding sphere (all instances) so the whole batch is culled when the
+        // Earth is off-screen (main pass) - writeBatches keeps it up to date when records come and go
+        im.boundingSphere = b.sphere;
+        im.frustumCulled = true;
         const glow = mat === MATS.glow;
         im.castShadow = !glow;
         im.receiveShadow = !glow;
@@ -5617,44 +6579,69 @@ const Machines = (() => {
     }
     parent.add(root);
     const rec = { id, root, objs, mats, anim, batch: b, tpl, a: 0, ph: rand(0, TAU), dim: 1, glowK: 1, fl: 0,
-      lastPop: clock, nextFx: clock + rand(0.4, 2.5), ready: false, dead: false, dying: false, tint: null, yaw: 0, pitch: 0, snap: true };
+      lastPop: clock, nextFx: clock + rand(0.4, 2.5), ready: false, dead: false, dying: false, tint: null, yaw: 0, pitch: 0, snap: true,
+      lodDt: 0, animF: -1, wVis: null, wDim: -1, wGlow: -1, wTint: null };
     b.recs.push(rec);
+    b.struct = true;
     return rec;
   }
   function dropRec(rec) {
     rec.dead = true;
     const b = rec.batch, i = b.recs.indexOf(rec);
-    if (i >= 0) b.recs.splice(i, 1);
+    if (i >= 0) { b.recs.splice(i, 1); b.struct = true; }
     if (rec.root.parent) rec.root.parent.remove(rec.root);
   }
+  /** v2.1 perf: only rewrite (and re-upload) instance slots that changed: root moved/scaled/shown, animated parts of
+   *  records animated this frame, colour (dim/glow) moved by > 0.2 %. Unchanged batches upload nothing. */
+  let mFrame = 0;
+  function mEq(a, b) { const x = a.elements, y = b.elements; for (let i = 0; i < 16; i++) if (x[i] !== y[i]) return false; return true; }
   function writeBatches() {
     for (const b of batches.values()) {
-      const recs = b.recs, n = recs.length;
+      const recs = b.recs, n = recs.length, meshes = b.meshes;
       if (!n) {
-        if (b.shown) { for (const mm of b.meshes) { mm.im.count = 0; mm.im.visible = false; } b.shown = 0; }
+        if (b.shown) { for (const mm of meshes) { mm.im.count = 0; mm.im.visible = false; } b.shown = 0; }
         continue;
       }
-      const pIdx = b.tpl.parentIdx;
+      const pIdx = b.tpl.parentIdx, dyn = b.tpl.dyn, full = b.struct || b.always || b.shown !== n;
+      for (const mm of meshes) { mm.dm = full; mm.dc = full; }
+      let rad = 0;
       for (let j = 0; j < n; j++) {
-        const r = recs[j];
-        r.root.updateMatrix();
-        r.mats[0].copy(r.root.matrix);
-        for (let i = 1; i < r.objs.length; i++) { const o = r.objs[i]; o.updateMatrix(); r.mats[i].multiplyMatrices(r.mats[pIdx[i]], o.matrix); }
-        const vis = r.root.visible;
-        for (let m = 0; m < b.meshes.length; m++) {
-          const mm = b.meshes[m];
-          mm.im.setMatrixAt(j, vis ? r.mats[mm.pi] : ZERO_M);
-          const tint = r.tint && r.tint[mm.pi];
-          _col.copy(tint || WHITE).multiplyScalar(mm.glow ? r.glowK : r.dim);
-          mm.im.setColorAt(j, _col);
+        const r = recs[j], root = r.root;
+        root.updateMatrix();
+        const vis = root.visible;
+        if (full) { const l = root.position.length(); if (l > rad) rad = l; }
+        const rootCh = full || vis !== r.wVis || !mEq(root.matrix, r.mats[0]);
+        const animCh = r.animF === mFrame;
+        const colCh = full || r.tint !== r.wTint || Math.abs(r.dim - r.wDim) > 0.002 || Math.abs(r.glowK - r.wGlow) > 0.002;
+        if (!rootCh && !animCh && !colCh) continue;
+        if (rootCh || animCh) {
+          r.mats[0].copy(root.matrix);
+          for (let i = 1; i < r.objs.length; i++) {
+            if (!rootCh && !dyn[i]) continue;
+            const o = r.objs[i];
+            o.updateMatrix();
+            r.mats[i].multiplyMatrices(r.mats[pIdx[i]], o.matrix);
+          }
         }
+        for (let m = 0; m < meshes.length; m++) {
+          const mm = meshes[m];
+          if (rootCh || (animCh && dyn[mm.pi])) { mm.im.setMatrixAt(j, vis ? r.mats[mm.pi] : ZERO_M); mm.dm = true; }
+          if (colCh) {
+            const tint = r.tint && r.tint[mm.pi];
+            _col.copy(tint || WHITE).multiplyScalar(mm.glow ? r.glowK : r.dim);
+            mm.im.setColorAt(j, _col);
+            mm.dc = true;
+          }
+        }
+        r.wVis = vis;
+        if (colCh) { r.wDim = r.dim; r.wGlow = r.glowK; r.wTint = r.tint; }
       }
-      for (const mm of b.meshes) {
-        mm.im.count = n;
-        mm.im.visible = true;
-        mm.im.instanceMatrix.needsUpdate = true;
-        mm.im.instanceColor.needsUpdate = true;
+      for (const mm of meshes) {
+        if (full) { mm.im.count = n; mm.im.visible = true; }
+        if (mm.dm) mm.im.instanceMatrix.needsUpdate = true;
+        if (mm.dc) mm.im.instanceColor.needsUpdate = true;
       }
+      if (full) { b.sphere.radius = rad + 7; b.struct = false; }
       b.shown = n;
     }
   }
@@ -6020,6 +7007,24 @@ const Machines = (() => {
     }));
   }
 
+  // ------------------------------------------------------------ animation LOD helpers (v2.1)
+  const _lp = new THREE.Vector3(), _ls = new THREE.Sphere(new THREE.Vector3(), 4);
+  /** could this record be on screen? (in the camera frustum and not behind the Earth's horizon; generous margins) */
+  function recSeen(r, camP, fr, earthR) {
+    const par = r.root.parent;
+    if (!par) return false;
+    _lp.copy(r.root.position).applyMatrix4(par.matrixWorld);
+    if (fr) { _ls.center.copy(_lp); if (!fr.intersectsSphere(_ls)) return false; }
+    const nx = _lp.x - earthC.x, ny = _lp.y - earthC.y, nz = _lp.z - earthC.z;
+    const vx = camP.x - _lp.x, vy = camP.y - _lp.y, vz = camP.z - _lp.z;
+    const d2 = nx * nx + ny * ny + nz * nz, v2 = vx * vx + vy * vy + vz * vz;
+    const dot = nx * vx + ny * vy + nz * vz;
+    if (dot >= 0) return true;
+    // horizon test against a sphere 15 % smaller than the Earth (tall towers near the limb still count as visible)
+    const rk = earthR * 0.85, k = 1 - (rk * rk) / Math.max(d2, 1e-6);
+    return dot * dot < k * d2 * v2;
+  }
+
   // ------------------------------------------------------------ idle animation (declared per part) + FX
   function wave(x, shape) {
     if (shape === 'drop') { const u = ((x / TAU) % 1 + 1) % 1; return u < 0.8 ? -1 + 2 * (u / 0.8) : 1 - 2 * ((u - 0.8) / 0.2); }
@@ -6237,6 +7242,13 @@ const Machines = (() => {
     if (World.sun) sunDir.copy(worldPosOf(World.sun)).sub(earthC).normalize();
     else if (World.sunDirection) sunDir.copy(World.sunDirection);
     fxBudget = 3;
+    mFrame++;
+    // v2.1 animation LOD (all quality levels): records behind the Earth, off-screen, or when the whole Earth is under
+    // ~20 px tall (a machine < 2 px) animate at 1/8 rate with the accumulated dt - nothing visible changes.
+    const camP = World.camera.position;
+    const allFar = World.earthVisible === false || (World.earthPx !== undefined && World.earthPx < 20);
+    const fr = World.frustum || null, earthR = World.earthRadius || 10;
+    const slot = mFrame & 7;
     for (let i = 0; i < records.length; i++) {
       const r = records[i];
       const on = Economy.isActive(r.id);
@@ -6247,7 +7259,14 @@ const Machines = (() => {
       else if (eff < 0.999) { r.fl -= dt; if (r.fl <= 0) { r.fl = rand(0.04, 0.22); r.glowK = Math.random() < 0.35 ? 0.08 : 0.45 + 0.55 * eff; } }
       else r.glowK = damp(r.glowK, 1, 5, dt);
       r.a += dt * sp;
-      if (r.anim.length) animate(r, dt, sp);
+      if (r.anim.length) {
+        r.lodDt += dt;
+        if (GALLERY || r.gallery || ((i & 7) === slot) || (!allFar && recSeen(r, camP, fr, earthR))) {
+          animate(r, r.lodDt, sp);
+          r.lodDt = 0;
+          r.animF = mFrame;
+        }
+      }
       if (sp > 0 && r.ready && fxBudget > 0 && clock >= r.nextFx && r.tpl.meta.fx.length) emitFx(r, sp);
     }
     animHQ(dt, clock);
@@ -7613,10 +8632,31 @@ const Space = (() => {
     FX.sparkle(worldPosOf(o, null, _a), { color: '#ffffff', count: 10, speed: 1.6, size: 0.06 });
     Tweens.add(0.35, (e) => o.scale.setScalar(Math.max(1e-4, s0 * (1 - e))), { ease: Ease.inQuad, onDone: () => { o.removeFromParent(); if (r.frame) r.frame.removeFromParent(); } });
   }
-  function updateMachines(dt, t) {
+  // v2.1 animation LOD: machines on a body that is off-screen animate at 1/8 rate with the accumulated dt
+  // (belts/ring places spread around their body, so they always animate)
+  const lodAcc = {}, _ls = new THREE.Sphere();
+  let lodF = 0;
+  function placeSeen(place, cache) {
+    if (cache[place] !== undefined) return cache[place];
+    const bd = body(place), fr = World.frustum;
+    let v = true;
+    if (bd && fr && place !== 'asteroids' && place !== 'kuiper' && place !== 'saturn') {
+      worldPosOf(bd, null, _ls.center);
+      _ls.radius = bodyR(place) * 2.2 + 4;
+      v = fr.intersectsSphere(_ls);
+    }
+    return (cache[place] = v);
+  }
+  function updateMachines(dt0, t) {
+    lodF++;
+    const cache = {};
     for (const id in inst) {
       const list = inst[id];
       if (!list.length) continue;
+      lodAcc[id] = (lodAcc[id] || 0) + dt0;
+      if (!placeSeen(BUILDINGS[id].place, cache) && (lodF & 7) !== 0) continue;
+      const dt = lodAcc[id];
+      lodAcc[id] = 0;
       const on = Economy.isActive(id), eff = on ? (G.eff[id] ?? 1) : 0, sp = 0.12 + 0.88 * eff;
       for (const r of list) {
         const c = r.cfg;
@@ -8720,6 +9760,8 @@ const Space = (() => {
   function update(dt, t) {
     if (!M) return;
     debugCam();
+    // v2.1 perf: the solar-system scene is not rendered in galaxy mode - keep only the flight (it must still arrive)
+    if (World.mode === 'galaxy') { if (F) updateFlight(dt); updateDebris(dt); return; }
     updatePad(dt, t);
     if (F) updateFlight(dt);
     updateDebris(dt);
@@ -9361,7 +10403,7 @@ const Interstellar = (() => {
   }
 
   // ------------------------------------------------------------------ GALAXY MAP decoration
-  const GX = { ok: false, root: null, deco: null, gs: 6, markers: {}, shown: {}, hold: {}, ownLines: null, range: null, rangeR: 0, rangeAnim: null,
+  const GX = { ok: false, root: null, deco: null, marks: null, gs: 6, markers: {}, shown: {}, hold: {}, ownLines: null, range: null, rangeR: 0, rangeAnim: null,
     terr: null, halo: null, sel: null, sol: null, billQ: new THREE.Quaternion() };
   const RING = new THREE.RingGeometry(0.78, 1, 32);
   const RING_THIN = new THREE.RingGeometry(0.9, 1, 32);
@@ -9395,6 +10437,14 @@ const Interstellar = (() => {
     toWorld(local, _v3);
     return Math.max(0.05, World.camera.position.distanceTo(_v3) * 0.0084);
   }
+  const FAR_HIDE = 0.6;
+  /** 0 = local star map view .. 1 = whole galaxy in view (12_galaxy.js) */
+  const galFar = () => (typeof Galaxy !== 'undefined' && Galaxy.farK) || 0;
+  /** galaxy camera presets from 12_galaxy.js ('home' = Sol neighbourhood, 'far' = whole spiral) */
+  function galView(kind) {
+    if (typeof Galaxy !== 'undefined' && Galaxy.overview && Galaxy.home) safe(() => (kind === 'far' ? Galaxy.overview() : Galaxy.home()));
+    else viewOnMap(null);
+  }
   function starState(id) {
     const st = G.inter.stars[id];
     if (st && st.owned) return 'owned';
@@ -9410,6 +10460,10 @@ const Interstellar = (() => {
     GX.deco = new THREE.Group();
     GX.deco.name = 'interstellar-galaxy';
     GX.root.add(GX.deco);
+    // per-star markers, Sol flag + selection live in their own group: hidden when the whole galaxy is in view
+    GX.marks = new THREE.Group();
+    GX.marks.name = 'interstellar-marks';
+    GX.deco.add(GX.marks);
     const s0 = STAR_ORDER[0];
     GX.gs = (World.starPos(s0).length() / STARS[s0].dist) || 6;
     const n = STAR_ORDER.length, dm = new THREE.Object3D();
@@ -9467,7 +10521,7 @@ const Interstellar = (() => {
     solIn.add(flagMesh(OWN));
     GX.sol.add(solIn);
     GX.sol.userData.inner = solIn;
-    GX.deco.add(GX.sol);
+    GX.marks.add(GX.sol);
     // selection brackets
     GX.sel = new THREE.Group();
     const bin = new THREE.Group();
@@ -9483,7 +10537,7 @@ const Interstellar = (() => {
     GX.sel.add(bin);
     GX.sel.userData.inner = bin;
     GX.sel.visible = false;
-    GX.deco.add(GX.sel);
+    GX.marks.add(GX.sel);
     gpInit();
     GX.ok = true;
   }
@@ -9514,7 +10568,7 @@ const Interstellar = (() => {
       m.add(inner);
       m.userData.inner = inner;
       m.userData.id = id;
-      GX.deco.add(m);
+      GX.marks.add(m);
       GX.markers[id] = m;
     }
     return m;
@@ -9578,7 +10632,7 @@ const Interstellar = (() => {
   }
 
   // ---- galaxy particle helper (FX lives in the system scene; this is our own small pool)
-  const GP = { mesh: null, list: [], rings: [], flashes: [], extras: [], MAX: 900 };
+  const GP = { mesh: null, list: [], rings: [], flashes: [], extras: [], MAX: 900, lastN: 0 };
   const _gc = new THREE.Color(), _gb = new THREE.Color(0, 0, 0), _gd = new THREE.Object3D();
   function gpInit() {
     GP.mesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 0), new THREE.MeshBasicMaterial({ transparent: true,
@@ -9645,9 +10699,12 @@ const Interstellar = (() => {
       GP.mesh.setColorAt(n, _gc);
       n++;
     }
+    if (n > 0 || GP.lastN > 0) {
+      GP.mesh.instanceMatrix.needsUpdate = true;
+      if (GP.mesh.instanceColor) GP.mesh.instanceColor.needsUpdate = true;
+    }
     GP.mesh.count = n;
-    GP.mesh.instanceMatrix.needsUpdate = true;
-    if (GP.mesh.instanceColor) GP.mesh.instanceColor.needsUpdate = true;
+    GP.lastN = n;
     for (let i = GP.rings.length - 1; i >= 0; i--) {
       const r = GP.rings[i];
       r.age += dt;
@@ -9840,10 +10897,18 @@ const Interstellar = (() => {
     GX.billQ.copy(_q).multiply(World.camera.quaternion);
     gpUpdate(dt);
     if (!on) { hideLabels(); return; }
+    // zoomed out to the whole spiral (Galaxy.farK): fade the local decorations, hide markers + labels
+    const far = galFar(), fk = 1 - clamp((far - 0.3) / 0.45, 0, 1);
+    GX.terr.material.opacity = 0.13 * fk;
+    GX.halo.material.opacity = 0.05 * fk;
+    GX.range.userData.wire.material.opacity = 0.09 * fk;
+    GX.range.userData.fill.material.opacity = 0.025 * fk;
+    GX.marks.visible = far < FAR_HIDE;
     GX.range.rotation.y += dt * 0.03;
     const eqm = GX.range.userData.eq.material;
-    eqm.opacity = 0.5 + 0.25 * Math.sin(t * 1.6);
-    GX.ownLines.material.opacity = 0.4 + 0.2 * Math.sin(t * 2.0);
+    eqm.opacity = (0.5 + 0.25 * Math.sin(t * 1.6)) * fk;
+    GX.ownLines.material.opacity = (0.4 + 0.2 * Math.sin(t * 2.0)) * fk;
+    if (!GX.marks.visible) { hideLabels(); I.hovered = null; return; }
     for (const id in GX.markers) {
       const m = GX.markers[id];
       if (!m.visible) continue;
@@ -9877,11 +10942,14 @@ const Interstellar = (() => {
     const tag = { owned: 'Yours', spied: 'Spied', explored: 'Explored', range: 'In range', none: 'Beyond range' }[st] || '';
     return `<i style="background:${f.color}"></i><b>${s.name}</b><span>${s.dist} ly · ${f.name}</span><em class="is-st-${st}">${tag}</em>`;
   }
+  let _rect = null;
+  addEventListener('resize', () => { _rect = null; });
+  const canvasRect = () => _rect || (_rect = World.renderer.domElement.getBoundingClientRect());
   function placeLabel(el, id) {
     if (!id || !STARS[id]) { el.style.display = 'none'; return; }
     toWorld(starLocal(id, _v), _v2).project(World.camera);
     if (_v2.z > 1) { el.style.display = 'none'; return; }
-    const r = World.renderer.domElement.getBoundingClientRect();
+    const r = canvasRect();
     el.style.display = 'block';
     el.style.transform = `translate(${(_v2.x * 0.5 + 0.5) * r.width + r.left}px, ${(-_v2.y * 0.5 + 0.5) * r.height + r.top}px)`;
     if (el._id !== id || el._st !== GX.shown[id]) { el._id = id; el._st = GX.shown[id]; el.innerHTML = labelHTML(id); }
@@ -9893,8 +10961,8 @@ const Interstellar = (() => {
   }
   function hideLabels() { if (LBL.sel) { LBL.sel.style.display = 'none'; LBL.hover.style.display = 'none'; } }
   function pickStar(cx, cy, maxPx = 26) {
-    if (!GX.ok) return null;
-    const r = World.renderer.domElement.getBoundingClientRect();
+    if (!GX.ok || galFar() >= FAR_HIDE) return null;
+    const r = canvasRect();
     let best = null, bd = maxPx * maxPx;
     for (const id of STAR_ORDER) {
       toWorld(starLocal(id, _v), _v2).project(World.camera);
@@ -10141,7 +11209,10 @@ const Interstellar = (() => {
     return [UI.h('span.is-stat', UI.h('i', 'PWR'), q(p)), UI.h('span.is-stat', UI.h('i', 'DEF'), q(d)), UI.h('span.is-stat', UI.h('i', 'SPD'), q(sp))];
   }
   function secTravel(el, ups) {
-    el.append(H('Star Map', UI.btn('Open galaxy map', () => viewOnMap(null), 'ghost.small')));
+    const bHome = UI.btn('Neighbourhood', () => galView('home'), 'ghost.small'), bFar = UI.btn('Overview', () => galView('far'), 'ghost.small');
+    bHome.title = 'Open the galaxy map at Sol and the nearby stars';
+    bFar.title = 'Zoom out until the whole spiral galaxy is in view';
+    el.append(H('Star Map', bHome, bFar));
     if (I.selected && STARS[I.selected]) el.append(selCard(I.selected, ups));
     else el.append(UI.h('div.of-muted.is-small', 'Pick a star below or click one on the galaxy map.'));
     const list = STAR_ORDER.filter((id) => Economy.starVisible(id) || (G.inter.stars[id] && G.inter.stars[id].explored))
@@ -10475,8 +11546,7 @@ const Interstellar = (() => {
   let errOnce = false;
   I.update = (dt, t) => {
     try {
-      updateDishes(dt, t);
-      updateStation(dt, t);
+      if (World.mode !== 'galaxy') { updateDishes(dt, t); updateStation(dt, t); }
       updateGalaxy(dt, t);
     } catch (err) { if (!errOnce) { errOnce = true; console.error('[Interstellar.update]', err); } }
   };
@@ -10576,7 +11646,7 @@ const Interstellar = (() => {
 .is-ownbadge{background:rgba(157,134,255,.3)!important;color:#efe8ff!important}
 .is-op{color:var(--fc,#ffcf4a)}
 .is-resonance .is-card{border-color:rgba(157,134,255,.45)}
-.is-starlabel{position:fixed;left:0;top:0;z-index:3;pointer-events:none;display:none;margin:-46px 0 0 16px;padding:5px 9px 6px;border-radius:10px;background:rgba(8,12,24,.82);border:1px solid rgba(255,255,255,.14);color:#eaf0ff;font:12px/1.25 var(--f-body,system-ui);white-space:nowrap;backdrop-filter:blur(6px)}
+.is-starlabel{position:fixed;left:0;top:0;z-index:3;pointer-events:none;display:none;margin:-46px 0 0 16px;padding:5px 9px 6px;border-radius:10px;background:rgba(8,12,24,.9);border:1px solid rgba(255,255,255,.14);color:#eaf0ff;font:12px/1.25 var(--f-body,system-ui);white-space:nowrap;}
 .is-starlabel.sel{border-color:rgba(255,207,74,.6);box-shadow:0 0 16px -4px rgba(255,207,74,.6)}
 .is-starlabel i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
 .is-starlabel b{font:700 13px var(--f-title,system-ui)}
@@ -11282,6 +12352,70 @@ const HUD = (() => {
     n['_rt_' + c] = setTimeout(() => n.classList.remove(c), ms);
   }
   function safe(fn, label) { try { return fn(); } catch (e) { console.error('[HUD' + (label ? ':' + label : '') + ']', e); return undefined; } }
+
+  // ------------------------------------------------------------ perf: quality level + on-screen tracking (invisible optimisations)
+  /** active quality level: World.quality.level (auto picks it from fps) or the explicit setting */
+  const qLevel = () => {
+    const q = typeof World !== 'undefined' && World.quality;
+    if (q && (q.level === 'high' || q.level === 'medium' || q.level === 'low')) return q.level;
+    const s = Settings.get('quality');
+    return s === 'medium' || s === 'low' ? s : 'high';
+  };
+  // refresh periods in seconds per level: [numbers (resources/top bar), open tab, structure (rail/badges)]
+  const RATES = { high: [0.1, 0.125, 0.25], medium: [0.125, 0.125, 0.3], low: [0.2, 0.2, 0.4] };
+  const perf = { cards: 0, skipped: 0, rows: 0, rowsSkipped: 0 };
+  /** IntersectionObserver wrapper: node._vis = false while the node is off-screen (unknown = treat as visible);
+   *  node._onVis() runs when it comes back near the viewport, so it is fresh before the player sees it. */
+  function makeWatcher(rootFn, margin) {
+    let io = null, gen = 1;
+    const nodes = new Set();
+    const cb = (entries) => {
+      for (const e of entries) {
+        const t = e.target, was = t._vis;
+        t._vis = e.isIntersecting;
+        if (e.isIntersecting && was === false && t._onVis) safe(t._onVis, 'onVis');
+      }
+    };
+    return {
+      watch(node, onVis) {
+        if (!node || typeof IntersectionObserver === 'undefined') return;
+        if (!io) { const root = rootFn(); if (!root) return; io = new IntersectionObserver(cb, { root, rootMargin: margin }); }
+        if (nodes.size > 1500) this.reset();
+        node._vis = undefined; node._onVis = onVis || null; node._wg = gen;
+        nodes.add(node);
+        io.observe(node);
+      },
+      watched: (node) => node._wg === gen,
+      reset() { if (io) io.disconnect(); gen++; nodes.clear(); },
+      /** big scroll jumps (scrollbar drag, PageDown, Home/End) can outrun the async observer: refresh what is in view
+       *  right now, inside the scroll event, so nothing stale is ever painted (layout is clean here: reads are cheap) */
+      catchUp() {
+        const root = rootFn();
+        if (!root || !nodes.size) return;
+        const r = root.getBoundingClientRect();
+        for (const n of nodes) {
+          if (n._vis !== false || !n.isConnected) continue;
+          const b = n.getBoundingClientRect();
+          if (b.bottom > r.top - 60 && b.top < r.bottom + 60) { n._vis = true; if (n._onVis) safe(n._onVis, 'catchUp'); }
+        }
+      },
+    };
+  }
+  const drWatch = makeWatcher(() => $.drBody, '360px 0px');
+  const resWatch = makeWatcher(() => $.resList, '120px 0px');
+  const onScreen = (node) => node._vis !== false;
+  /** visibility-aware UI.refreshAll for other parts' tabs: cost rows far off-screen are refreshed when scrolled near */
+  function refreshCosts(holder) {
+    const list = holder.querySelectorAll('[data-of-cost]');
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      if (!drWatch.watched(c)) { drWatch.watch(c, () => UI.refreshCost(c)); UI.refreshCost(c); }
+      else if (c._vis !== false) UI.refreshCost(c);
+    }
+  }
+  const MOBILE = matchMedia('(max-width: 760px)');
+  const HOVER = matchMedia('(hover: hover)');
+  const SPEED = clamp(parseFloat(QS.get('speed') || '1') || 1, 0.1, 200);
   const etaText = (s) => (!isFinite(s) ? '' : s < 1 ? 'now' : fmtTime(s));
   const resName = (r) => (RES_INFO[r] ? RES_INFO[r].name : r);
   const bodyName = (b) => BODY_NAME[b] || (PLACES[b] ? PLACES[b].name : b);
@@ -11335,6 +12469,7 @@ const HUD = (() => {
           <div class="obj-bar"><span id="objBar"></span></div>
         </div>
         <div class="controls glass">
+          <span class="fps-pill" id="fpsPill" hidden title="Frames per second (Settings > Graphics)"><b>--</b>FPS<i></i></span>
           <div class="viewsel" id="viewSel">
             <button class="vbtn" data-h="views" id="viewBtn" title="Camera view (G = galaxy)"><i class="vdot" id="viewDot"></i><span id="viewName">Earth</span>${uIco('chevron')}</button>
             <div class="vmenu glass" id="viewMenu" hidden></div>
@@ -11387,7 +12522,7 @@ const HUD = (() => {
       <div id="spops"></div>`;
     for (const id of ['coName', 'coSub', 'objective', 'objStep', 'objText', 'objBar', 'viewSel', 'viewBtn', 'viewDot', 'viewName', 'viewMenu',
       'muteBtn', 'spinBtn', 'saveBtn', 'resources', 'resSub', 'resList', 'brownout', 'rail', 'drawer', 'drIco', 'drTitle', 'drSub', 'drBody',
-      'toasts', 'tip', 'mConfirm', 'cIco', 'cTitle', 'cText', 'cNo', 'cYes', 'mVictory', 'vStars', 'spops']) $[id] = document.getElementById(id);
+      'toasts', 'tip', 'mConfirm', 'cIco', 'cTitle', 'cText', 'cNo', 'cYes', 'mVictory', 'vStars', 'spops', 'fpsPill']) $[id] = document.getElementById(id);
     spopLayer = $.spops;
     applySettingsClasses();
   }
@@ -11417,6 +12552,33 @@ const HUD = (() => {
     tog(hudRoot, 'soft-costs', !Settings.get('redCosts'));
     tog(hudRoot, 'soft-destroy', !Settings.get('redDestroy'));
     syncQuick();
+    syncFps();
+  }
+
+  // ------------------------------------------------------------ optional FPS counter (Settings 'showFps')
+  let fpsRaf = 0, fpsN = 0, fpsT0 = 0;
+  const LEVEL_TAG = { high: 'HIGH', medium: 'MED', low: 'LOW' };
+  function fpsTick(now) {
+    fpsRaf = requestAnimationFrame(fpsTick);
+    if (!fpsT0) { fpsT0 = now; fpsN = 0; return; }
+    fpsN++;
+    const span = now - fpsT0;
+    if (span < 500) return;
+    const fps = Math.round((fpsN * 1000) / span);
+    fpsN = 0; fpsT0 = now;
+    const p = $.fpsPill;
+    txt(p.firstChild, fps);
+    tog(p, 'warn', fps < 50 && fps >= 30);
+    tog(p, 'bad', fps < 30);
+    const q = World.quality;
+    txt(p.lastChild, q && q.level ? (Settings.get('quality') === 'auto' ? 'AUTO ' : '') + (LEVEL_TAG[q.level] || '') : '');
+  }
+  function syncFps() {
+    if (!$.fpsPill) return;
+    const on = !!Settings.get('showFps');
+    if ($.fpsPill.hidden === on) $.fpsPill.hidden = !on;
+    if (on && !fpsRaf) { fpsT0 = 0; fpsRaf = requestAnimationFrame(fpsTick); }
+    else if (!on && fpsRaf) { cancelAnimationFrame(fpsRaf); fpsRaf = 0; }
   }
 
   // ------------------------------------------------------------ resources panel
@@ -11426,6 +12588,7 @@ const HUD = (() => {
     return k + '|' + (Economy.techLevel('storage') > 0 ? 1 : 0);
   }
   function buildResources() {
+    resWatch.reset();
     $.resList.innerHTML = '';
     resRows = {};
     let n = 0;
@@ -11435,9 +12598,10 @@ const HUD = (() => {
       const wrap = el('div', 'res-group' + (prefs.groups[g.id] ? ' collapsed' : ''));
       wrap.innerHTML = `<button class="rg-head" data-h="rgroup" data-g="${g.id}"><span>${esc(g.name)}</span><i class="rg-count">${list.length}</i>${uIco('chevron')}</button><div class="rg-body"></div>`;
       const body = wrap.lastChild;
-      for (const r of list) { const row = makeResRow(r); resRows[r] = row; body.appendChild(row.el); n++; }
+      for (const r of list) { const row = makeResRow(r); row.g = g.id; resRows[r] = row; body.appendChild(row.el); n++; }
       $.resList.appendChild(wrap);
     }
+    for (const r in resRows) { const row = resRows[r]; resWatch.watch(row.el, () => row.refresh()); }
     txt($.resSub, n + ' / ' + RES.length);
   }
   function makeResRow(r) {
@@ -11490,7 +12654,15 @@ const HUD = (() => {
     };
   }
   function refreshResources() {
-    for (const r in resRows) resRows[r].refresh();
+    // skip rows the player cannot see: collapsed groups / scrolled out of the panel (IntersectionObserver)
+    // and the whole list while the panel is folded away on phones; they refresh the moment they show
+    const hidden = MOBILE.matches && !hudRoot.classList.contains('res-open');
+    for (const r in resRows) {
+      const row = resRows[r];
+      if (hidden || !onScreen(row.el)) { perf.rowsSkipped++; continue; }
+      perf.rows++;
+      row.refresh();
+    }
     const brown = G.efficiency < 0.999 && G.use.energy > 0;
     if ($.brownout.hidden === brown) $.brownout.hidden = !brown;
     if (brown) txt($.brownout.lastChild, `Energy deficit: power users at ${Math.round(G.efficiency * 100)}%`);
@@ -11575,7 +12747,7 @@ const HUD = (() => {
       let badge = t && t.badge ? safe(() => t.badge(), 'badge:' + id) : null;
       if (badge === true) badge = '!';
       const s = badge ? String(typeof badge === 'number' ? (badge > 99 ? '99+' : badge) : badge) : '';
-      const bEl = b.querySelector('.r-badge');
+      const bEl = b._badge || (b._badge = b.querySelector('.r-badge'));
       txt(bEl, s);
       tog(b, 'has-badge', !!s);
     }
@@ -11593,6 +12765,7 @@ const HUD = (() => {
     if (!(t.icon && String(t.icon).includes('<svg'))) htm($.drIco, tabIcon(t)); else htm($.drIco, t.icon);
     txt($.drTitle, t.label || id);
     txt($.drSub, t.subtitle || TAB_SUB[id] || '');
+    drWatch.reset();
     $.drBody.innerHTML = '';
     const holder = el('div', 'dr-content' + (keepScroll ? ' quiet' : ''));
     holder.dataset.tab = id;
@@ -11600,7 +12773,7 @@ const HUD = (() => {
     safe(() => t.build(holder), 'build:' + id);
     if (t.onShow) safe(() => t.onShow(holder), 'onShow:' + id);
     if (t.update) safe(() => t.update(holder, 0), 'update:' + id);
-    UI.refreshAll(holder);
+    if (!t.ownCosts) UI.refreshAll(holder);
     $.drBody.scrollTop = scroll;
     $.drawer.classList.add('open');
     tog(hudRoot, 'drawer-open', true);
@@ -11628,7 +12801,7 @@ const HUD = (() => {
     if (!holder) return;
     if (!tabVisible(cur)) { closeDrawer(); return; }
     if (cur.update) safe(() => cur.update(holder, dt), 'update:' + cur.id);
-    UI.refreshAll(holder);
+    if (!cur.ownCosts) refreshCosts(holder);   // own tabs refresh their (on-screen) cost chips themselves
   }
   const TAB_SUB = {
     build: 'Machines, power and industry', research: 'Spend Science on new technology', solar: 'Rockets and destinations',
@@ -11721,7 +12894,7 @@ const HUD = (() => {
     y = clamp(y, 6, innerHeight - th - 6);
     $.tip.style.transform = `translate(${x.toFixed(0)}px,${y.toFixed(0)}px)`;
   }
-  function hideTip() { tipTarget = null; if ($.tip) $.tip.hidden = true; }
+  function hideTip() { tipTarget = null; if ($.tip && !$.tip.hidden) $.tip.hidden = true; }
 
   // ------------------------------------------------------------ toasts
   const TOAST_KIND = {
@@ -11754,7 +12927,8 @@ const HUD = (() => {
     t.innerHTML = `<div class="t-ico">${icon}</div><div class="t-body"><div class="t-kicker">${esc(o.title || k.label)}</div>
       <div class="t-text">${esc(text)}</div>${o.sub ? `<div class="t-sub">${o.sub}</div>` : ''}</div><div class="t-life"><span></span></div>`;
     $.toasts.prepend(t);
-    const rec = { el: t, age: 0, life: o.life || 5, bar: t.querySelector('.t-life span'), dead: false };
+    const rec = { el: t, age: 0, life: o.life || 5, bar: t.querySelector('.t-life span'), dead: false, anim: null };
+    if (rec.bar.animate) rec.anim = safe(() => rec.bar.animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0)' }], { duration: (rec.life * 1000) / SPEED, easing: 'linear', fill: 'forwards' }), 'toastbar') || null;
     t.addEventListener('click', () => killToast(rec));
     toasts.push(rec);
     const alive = toasts.filter((x) => !x.dead);
@@ -11773,7 +12947,7 @@ const HUD = (() => {
     for (let i = toasts.length - 1; i >= 0; i--) {
       const t = toasts[i];
       t.age += dt;
-      bar(t.bar, 1 - t.age / t.life);
+      if (!t.anim) bar(t.bar, 1 - t.age / t.life);
       if (t.age >= t.life) killToast(t);
     }
   }
@@ -11891,7 +13065,7 @@ const HUD = (() => {
     return Object.keys(b.use).some((r) => r !== 'energy') || (b.prod.energy > 0);
   });
   const BuildTab = {
-    root: null, cards: [], key: '', head: null, catBtns: {},
+    root: null, cards: [], fams: [], key: '', head: null, catBtns: {},
     visibleCats() { return BUILD_CATS.filter((c) => BUILDING_ORDER.some((id) => BUILDINGS[id].cat === c.id && Economy.isUnlocked(id))); },
     structKey() {
       let k = prefs.cat + '|' + (Economy.canDestroy() ? 1 : 0) + '|' + (Settings.get('hideCompleted') ? 1 : 0) + '|';
@@ -11932,6 +13106,8 @@ const HUD = (() => {
     },
     render(first) {
       this.cards = [];
+      this.fams = [];
+      drWatch.reset();
       this.body.innerHTML = '';
       const cat = prefs.cat;
       let k = 0;
@@ -11949,18 +13125,29 @@ const HUD = (() => {
             <button class="fam-title" data-h="famcollapse" data-fam="${f}"><span class="fam-ico">${rIco(fam.res)}</span><b>${esc(fam.label)}</b>${multi ? `<span class="fam-tiers">${ids.length}/${fam.tiers.length} tiers</span>` : ''}${uIco('chevron')}</button>
             <span class="fam-owned"></span>${sw}</div><div class="fam-body"></div>`;
         const body = sec.lastChild;
-        const famRef = { owned: sec.querySelector('.fam-owned'), tgl: sec.querySelector('.fam-tgl'), sec, f, ids };
-        for (const id of ids) { const c = this.makeCard(id); body.appendChild(c.el); this.cards.push(c); }
-        this.cards.push({ refresh: () => {
+        // off-screen families skip layout/paint (content-visibility) and their 8 Hz refresh (IntersectionObserver)
+        sec.style.setProperty('contain-intrinsic-block-size', 'auto ' + (28 + ids.length * 127) + 'px');
+        const famRef = { owned: sec.querySelector('.fam-owned'), tgl: sec.querySelector('.fam-tgl'), sec, f, ids, cards: [] };
+        for (const id of ids) { const c = this.makeCard(id); body.appendChild(c.el); this.cards.push(c); famRef.cards.push(c); }
+        famRef.head = () => {
           let n = 0; for (const id of famRef.ids) n += G.count[id];
           txt(famRef.owned, n ? fmt(n) + ' owned' : '');
           if (famRef.tgl) { const off = !!G.famOff[f]; tog(famRef.tgl, 'off', off); tog(famRef.sec, 'fam-off', off); txt(famRef.tgl.lastChild, off ? 'OFF' : 'ON'); }
-        } });
+        };
+        famRef.refresh = () => {
+          famRef.head();
+          if (prefs.fams[f]) { perf.skipped += famRef.cards.length; return; }   // collapsed: cards are not shown
+          for (const c of famRef.cards) c.refresh();
+          perf.cards += famRef.cards.length;
+        };
+        this.fams.push(famRef);
         this.body.appendChild(sec);
+        drWatch.watch(sec, famRef.refresh);
       }
       if (!this.body.children.length) this.body.appendChild(el('div', 'of-muted empty', 'Nothing to build here yet.'));
       this.update();
     },
+    refreshFam(f) { const fr = this.fams.find((x) => x.f === f); if (fr) fr.refresh(); },
     makeCard(id) {
       const b = BUILDINGS[id], max = Economy.maxOf(id);
       const tc = TIER_COL[(b.tier || 1) - 1];
@@ -12029,7 +13216,7 @@ const HUD = (() => {
           k = clamp(k, 1, Math.max(1, max - n));
           const cost = k > 1 ? Economy.costOfN(id, k) : Economy.costOf(id);
           const cs = costSig(cost);
-          if (cs !== sig) { sig = cs; UI.setCost(costEl, cost); }
+          if (cs !== sig) { sig = cs; UI.setCost(costEl, cost); } else UI.refreshCost(costEl);
           const ok = Economy.canAfford(cost);
           tog(c, 'can', ok);
           const over = Economy.overCap(cost).length > 0;
@@ -12042,7 +13229,10 @@ const HUD = (() => {
     },
     update() {
       this.sync();
-      for (const c of this.cards) c.refresh();
+      for (const fr of this.fams) {
+        if (onScreen(fr.sec)) fr.refresh();
+        else perf.skipped += fr.cards.length;
+      }
       for (const id in this.catBtns) {
         let has = false;
         for (const b of newB) if (BUILDINGS[b] && BUILDINGS[b].cat === id) { has = true; break; }
@@ -12069,6 +13259,7 @@ const HUD = (() => {
     },
     render(first) {
       const root = this.root;
+      drWatch.reset();
       root.innerHTML = '';
       this.cards = [];
       const avail = [], repeat = [], locked = [], done = [];
@@ -12089,7 +13280,7 @@ const HUD = (() => {
         const s = el('div', 'of-section' + (first ? '' : ' quiet'));
         s.appendChild(el('div', 'of-h', `${esc(title)}<span class="of-badge">${list.length}</span>`));
         const grid = el('div', 'tech-grid ' + cls);
-        for (const t of list) { const c = mk(t); grid.appendChild(c.el); if (c.refresh) this.cards.push(c); }
+        for (const t of list) { const c = mk(t); grid.appendChild(c.el); if (c.refresh) { this.cards.push(c); drWatch.watch(c.el, () => c.refresh()); } }
         s.appendChild(grid);
         root.appendChild(s);
       };
@@ -12128,7 +13319,7 @@ const HUD = (() => {
           if (maxed) { txt(ref.eta, 'MAX'); bar(ref.fill, 1); return; }
           const cost = { science: Economy.techCost(t) };
           const cs = costSig(cost);
-          if (cs !== sig) { sig = cs; UI.setCost(costEl, cost); }
+          if (cs !== sig) { sig = cs; UI.setCost(costEl, cost); } else UI.refreshCost(costEl);
           const ok = Economy.canAfford(cost);
           tog(c, 'can', ok);
           bar(ref.fill, ok ? 1 : costProgress(cost));
@@ -12146,7 +13337,10 @@ const HUD = (() => {
         <div class="tc-desc">${esc(T.desc)}</div><div class="reqs"><span class="of-muted">Needs</span>${reqs.join('')}</div>`);
       return { el: c };
     },
-    update() { this.sync(); for (const c of this.cards) c.refresh(); },
+    update() {
+      this.sync();
+      for (const c of this.cards) { if (!c.el || onScreen(c.el)) { c.refresh(); perf.cards++; } else perf.skipped++; }
+    },
   };
 
   // ------------------------------------------------------------ ACHIEVEMENTS tab
@@ -12173,6 +13367,7 @@ const HUD = (() => {
       const k = prefs.achKind + '|' + (Settings.get('hideCompleted') ? 1 : 0);
       if (k === this.key) return;
       this.key = k;
+      drWatch.reset();
       this.list.innerHTML = '';
       this.rows = [];
       const hide = Settings.get('hideCompleted');
@@ -12187,8 +13382,10 @@ const HUD = (() => {
         r.innerHTML = `<span class="ach-ico">${icon}</span><div class="ach-main"><div class="of-row"><b>${esc(a.name)}</b><span class="ach-val"></span></div>
           <div class="ach-desc of-muted"></div><div class="of-progress"><i></i></div></div><div class="pips">${a.tiers.map(() => '<i></i>').join('')}</div>`;
         const q = (s) => r.querySelector(s);
-        this.rows.push({ id, a, el: r, val: q('.ach-val'), desc: q('.ach-desc'), prog: q('.of-progress'), pips: [...r.querySelectorAll('.pips i')] });
+        const row = { id, a, el: r, val: q('.ach-val'), desc: q('.ach-desc'), prog: q('.of-progress'), pips: [...r.querySelectorAll('.pips i')] };
+        this.rows.push(row);
         this.list.appendChild(r);
+        drWatch.watch(r, () => this.refreshRow(row));
       }
       if (!this.rows.length) this.list.appendChild(el('div', 'of-muted empty', 'Every bracket here is complete.'));
     },
@@ -12204,15 +13401,19 @@ const HUD = (() => {
       for (const id of ACH_ORDER) { const t = G.ach[id] || 0; if (t) started++; if (t >= ACHIEVEMENTS[id].tiers.length) full++; }
       txt(this.hRef.counts, `${started} of ${ACH_ORDER.length} brackets started · ${full} complete`);
       for (const row of this.rows) {
-        const a = row.a, t = G.ach[row.id] || 0, v = Economy.achValue(a);
-        const next = a.tiers[t];
-        txt(row.val, next === undefined ? 'COMPLETE' : fmt(v) + ' / ' + fmt(next));
-        txt(row.desc, a.desc + (next === undefined ? '' : ` · tier ${TIER_NAMES[t]} at ${fmt(next)}`));
-        const prev = t ? a.tiers[t - 1] : 0;
-        UI.setProgress(row.prog, next === undefined ? 1 : (v - prev) / Math.max(1e-9, next - prev));
-        tog(row.el, 'done', next === undefined);
-        row.pips.forEach((p, i) => tog(p, 'on', i < t));
+        if (onScreen(row.el)) { this.refreshRow(row); perf.cards++; } else perf.skipped++;
       }
+    },
+    refreshRow(row) {
+      const a = row.a, t = G.ach[row.id] || 0, v = Economy.achValue(a);
+      const next = a.tiers[t];
+      txt(row.val, next === undefined ? 'COMPLETE' : fmt(v) + ' / ' + fmt(next));
+      txt(row.desc, a.desc + (next === undefined ? '' : ` · tier ${TIER_NAMES[t]} at ${fmt(next)}`));
+      const prev = t ? a.tiers[t - 1] : 0;
+      const f = next === undefined ? 1 : (v - prev) / Math.max(1e-9, next - prev);
+      if (row._pf === undefined || Math.abs(row._pf - f) > 0.0005) { row._pf = f; UI.setProgress(row.prog, f); }
+      tog(row.el, 'done', next === undefined);
+      row.pips.forEach((p, i) => tog(p, 'on', i < t));
     },
   };
 
@@ -12333,8 +13534,17 @@ const HUD = (() => {
       const vol = UI.h('input.of-range', { type: 'range', min: 0, max: 1, step: 0.05, value: Settings.get('volume') });
       vol.addEventListener('input', () => Settings.set('volume', +vol.value));
       vol.addEventListener('change', () => Sfx.play('buy', 3));
-      sec('Graphics & sound', toggle('bloom', 'Bloom glow'), toggle('shadows', 'Shadows'), toggle('spin', 'Earth spin'),
+      // performance preset: World reads Settings 'quality' (auto | high | medium | low) and reports World.quality
+      const quality = segm('quality', [['auto', 'Auto'], ['high', 'High'], ['medium', 'Medium'], ['low', 'Low']]);
+      quality.classList.add('q-seg');
+      this.qAuto = el('span', 'of-tag num q-auto');
+      quality.addEventListener('click', () => this.update());
+      const qNote = el('div', 'set-note of-muted', 'High = full detail. Medium and Low keep every model and effect, but render some internal effects at lower resolution and update hidden things less often, for slower PCs and school laptops. Auto picks for you.');
+      sec('Graphics & sound', line('Quality', UI.h('div.of-row.q-row', quality, this.qAuto)), qNote,
+        toggle('showFps', 'FPS counter', 'small readout in the top bar'),
+        toggle('bloom', 'Bloom glow'), toggle('shadows', 'Shadows'), toggle('spin', 'Earth spin'),
         toggle('sfx', 'Sound effects', null, () => syncQuick()), line('Volume', vol));
+      this.update();
       // saves
       const auto = segm('autosave', [[30, '30s'], [120, '2m'], [600, '10m'], [0, 'Off']]);
       const ta = UI.h('textarea.of-input.save-box', { rows: 3, spellcheck: 'false', placeholder: 'Export creates a save code here. Paste a code to import it.' });
@@ -12373,6 +13583,17 @@ const HUD = (() => {
       }, { title: 'Hard reset?', yes: 'Continue' });
       sec('Danger zone', line('Hard reset', UI.btn([el('span', '', uIco('trash')), 'Reset everything'], hard, 'danger small'), 'asks twice'));
       root.appendChild(el('div', 'of-muted ver', 'Space Foundry v' + VERSION + ' · keys: 1-9 panels, M mute, G galaxy, Space mine, Esc close'));
+    },
+    /** Auto: show the level it picked and the measured fps (World.quality = {mode, level, fps}) */
+    update() {
+      const a = this.qAuto;
+      if (!a || !a.isConnected) return;
+      const q = World.quality;
+      const auto = (Settings.get('quality') || 'auto') === 'auto' && !!q;
+      if (a._show !== auto) { a._show = auto; a.style.display = auto ? '' : 'none'; }
+      if (!auto) return;
+      const lvl = q && q.level ? q.level.charAt(0).toUpperCase() + q.level.slice(1) : '';
+      txt(a, lvl ? 'Using ' + lvl + (q.fps > 0 ? ' · ' + Math.round(q.fps) + ' fps' : '') : 'Measuring...');
     },
   };
 
@@ -12413,14 +13634,14 @@ const HUD = (() => {
   // ------------------------------------------------------------ own tab registration
   registerTab({ id: 'build', label: 'Build', order: 10, visible: () => true,
     badge: () => { let n = 0; for (const id of newB) if (BUILD_CATS.some((c) => c.id === BUILDINGS[id].cat)) n++; return n; },
-    build: (r) => BuildTab.build(r), update: () => BuildTab.update() });
+    build: (r) => BuildTab.build(r), update: () => BuildTab.update(), ownCosts: true });
   registerTab({ id: 'research', label: 'Research', order: 20, visible: () => true,
     badge: () => { let n = 0; for (const t of TECH_ORDER) if (!TECHS[t].repeat && Economy.techVisible(t) && Economy.techLevel(t) < 1 && G.res.science >= Economy.techCost(t)) n++; return n; },
-    build: (r) => ResearchTab.build(r), update: () => ResearchTab.update() });
+    build: (r) => ResearchTab.build(r), update: () => ResearchTab.update(), ownCosts: true });
   registerTab({ id: 'achievements', label: 'Awards', subtitle: 'Brackets, tiers and rank', order: 80, visible: () => true,
-    build: (r) => AchTab.build(r), update: () => AchTab.update() });
+    build: (r) => AchTab.build(r), update: () => AchTab.update(), ownCosts: true });
   registerTab({ id: 'stats', label: 'Stats', order: 90, visible: () => true, build: (r) => StatsTab.build(r), update: () => StatsTab.update() });
-  registerTab({ id: 'settings', label: 'Settings', order: 100, visible: () => true, build: (r) => SettingsTab.build(r) });
+  registerTab({ id: 'settings', label: 'Settings', order: 100, visible: () => true, build: (r) => SettingsTab.build(r), update: () => SettingsTab.update() });
   registerTab({ id: 'help', label: 'Help', order: 110, visible: () => true, build: (r) => HelpTab.build(r) });
 
   // ------------------------------------------------------------ actions
@@ -12456,12 +13677,13 @@ const HUD = (() => {
         const g = b.dataset.g;
         prefs.groups[g] = !prefs.groups[g];
         b.parentNode.classList.toggle('collapsed', !!prefs.groups[g]);
+        if (!prefs.groups[g]) for (const r in resRows) if (resRows[r].g === g) resRows[r].refresh();
         savePrefs(); Sfx.play('tick');
         break;
       }
       case 'tab': openTab(b.dataset.tab, { toggle: true }); break;
       case 'close': closeDrawer(); break;
-      case 'res-toggle': hudRoot.classList.toggle('res-open'); if (hudRoot.classList.contains('res-open')) closeDrawer(); Sfx.play('click'); refreshRail(); break;
+      case 'res-toggle': hudRoot.classList.toggle('res-open'); if (hudRoot.classList.contains('res-open')) closeDrawer(); Sfx.play('click'); refreshRail(); refreshResources(); break;
       case 'views': $.viewMenu.hidden = !$.viewMenu.hidden; if (!$.viewMenu.hidden) { $.viewMenu._k = ''; refreshViewMenu(); } Sfx.play('click'); break;
       case 'view': setView(b.dataset.view); Sfx.play('click'); break;
       case 'mute': Sfx.toggle(); syncQuick(); break;
@@ -12484,6 +13706,7 @@ const HUD = (() => {
       case 'famcollapse': {
         const f = b.dataset.fam; prefs.fams[f] = !prefs.fams[f]; savePrefs();
         b.closest('.fam').classList.toggle('collapsed', !!prefs.fams[f]); Sfx.play('tick');
+        if (!prefs.fams[f]) BuildTab.refreshFam(f);
         break;
       }
       case 'destroy': {
@@ -12744,7 +13967,7 @@ const HUD = (() => {
     document.addEventListener('click', (e) => { if (!$.viewMenu.hidden && !e.target.closest('#viewSel')) $.viewMenu.hidden = true; });
     hudRoot.addEventListener('pointerover', (e) => {
       const t = e.target.closest && e.target.closest('[data-tip]');
-      if (t && hudRoot.contains(t) && t !== tipTarget && matchMedia('(hover: hover)').matches) showTip(t);
+      if (t && hudRoot.contains(t) && t !== tipTarget && HOVER.matches) showTip(t);
       const n = e.target.closest && e.target.closest('.is-new');
       if (n && hudRoot.contains(n)) {
         const k = n.dataset.newkey || '';
@@ -12759,8 +13982,14 @@ const HUD = (() => {
       const to = e.relatedTarget;
       if (!to || !tipTarget.contains(to)) hideTip();
     });
-    $.drBody.addEventListener('scroll', hideTip, { passive: true });
-    $.resList.addEventListener('scroll', hideTip, { passive: true });
+    let lastSt = 0;
+    $.drBody.addEventListener('scroll', () => {
+      hideTip();
+      const st = $.drBody.scrollTop;
+      if (Math.abs(st - lastSt) > 200) drWatch.catchUp();
+      lastSt = st;
+    }, { passive: true });
+    $.resList.addEventListener('scroll', () => { hideTip(); resWatch.catchUp(); }, { passive: true });
     addEventListener('keydown', onKey);
     addEventListener('resize', () => { if (tipTarget) placeTip(); });
     wireBus();
@@ -12772,10 +14001,13 @@ const HUD = (() => {
     updatePops(dt);
     updateToasts(dt);
     acc += dt; accTab += dt; accStruct += dt;
-    if (accStruct >= 0.25) { accStruct = 0; structTick(false); }
-    if (acc >= 0.1) { acc = 0; refreshAll(); }
-    if (accTab >= 0.125) { const d = accTab; accTab = 0; updateOpenTab(d); }
+    const rt = RATES[qLevel()] || RATES.high;   // low quality: numbers at ~5 Hz instead of 8-10 Hz
+    if (accStruct >= rt[2]) { accStruct = 0; structTick(false); }
+    if (acc >= rt[0]) { acc = 0; refreshAll(); }
+    if (accTab >= rt[1]) { const d = accTab; accTab = 0; updateOpenTab(d); }
   };
+  /** debug counters for the perf harness: cards/rows refreshed vs skipped since the last call */
+  H._perf = () => { const o = Object.assign({ level: qLevel() }, perf); perf.cards = perf.skipped = perf.rows = perf.rowsSkipped = 0; return o; };
   H.registerTab = registerTab;
   H.openTab = (id) => openTab(id);
   H.setTab = H.openTab;
