@@ -11687,6 +11687,7 @@ const Interstellar = (() => {
 // =====================================================================
 const Admin = (() => {
   const HASH = 'cd2707ab436b97081f3d2a3c5b5a0a49b22e16bad1507b9b5228a1dcf7404275';
+  const CODE_HASH = 'e756fc8644d861c3f4b562d655abc1285315027a3a7e88f32a9d925b803ffd69';   // fingerprint of the owner's unlock code (the code itself is never in this file)
   const LS_KEY = 'space-foundry-admin';
   const A = { enabled: false };
   const isEdge = () => /\bEdg\//.test(navigator.userAgent);
@@ -11704,8 +11705,9 @@ const Admin = (() => {
       history.replaceState(null, '', location.pathname + location.search);   // strip the key from the address bar
     }
     if (!key) { try { key = localStorage.getItem(LS_KEY); } catch (e) { key = null; } }
-    if (!key || !isEdge()) return false;
-    if ((await sha256(key)) !== HASH) return false;
+    if (!key) return false;
+    const hk = await sha256(key.trim().toUpperCase() === key.trim() ? key.trim() : key);
+    if (hk !== HASH && hk !== CODE_HASH) return false;
     try { localStorage.setItem(LS_KEY, key); } catch (e) { /* ignore */ }
     return true;
   }
@@ -11789,8 +11791,39 @@ const Admin = (() => {
     HUD.toast('+' + fmt(amt) + ' ' + RES_INFO[r].name, 'info');
   }
 
+  // ---- lock screen (shown to everyone until the right code is entered)
+  let cooldown = 0;
+  async function tryCode(code) {
+    const c = String(code || '').trim().toUpperCase();
+    if (!c) return false;
+    if (Date.now() < cooldown) { HUD.toast('Wait a moment before trying again', 'warn', { force: true }); return false; }
+    if ((await sha256(c)) !== CODE_HASH) {
+      cooldown = Date.now() + 3000;
+      HUD.toast('Wrong admin code', 'error', { force: true });
+      if (typeof Sfx !== 'undefined') Sfx.play('denied');
+      return false;
+    }
+    try { localStorage.setItem(LS_KEY, c); } catch (e) { /* ignore */ }
+    A.enabled = true;
+    HUD.toast('Admin panel unlocked', 'success', { force: true });
+    if (HUD.refreshTab) HUD.refreshTab('admin');
+    return true;
+  }
+  function buildLock(root) {
+    const h = UI.h;
+    const inp = h('input', { type: 'password', placeholder: 'Enter admin code', autocomplete: 'off', spellcheck: 'false',
+      style: { width: '100%', boxSizing: 'border-box', padding: '10px 12px', borderRadius: '10px', border: '1px solid rgba(255,255,255,.18)', background: 'rgba(0,0,0,.35)', color: 'inherit', font: '600 14px/1.2 inherit', letterSpacing: '.12em' } });
+    inp.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') tryCode(inp.value); });
+    root.appendChild(h('div.of-section',
+      h('div.of-h', 'Admin verification'),
+      h('div.of-muted', { style: { margin: '0 0 10px' } }, 'Owner tools are locked. Enter the admin code to unlock them in this browser.'),
+      inp,
+      h('div.of-row', { style: { marginTop: '10px' } }, UI.btn('Verify', () => tryCode(inp.value), 'primary'))));
+  }
+
   // ---- panel
   function build(root) {
+    if (!A.enabled) { buildLock(root); return; }
     const h = UI.h;
     const btn = (label, fn, kind = 'ghost') => UI.btn(label, fn, kind);
     const section = (title, ...kids) => h('div.of-section', h('div.of-h', title), ...kids);
@@ -11798,7 +11831,7 @@ const Admin = (() => {
     const input = (attrs) => h('input', Object.assign({ style: { width: '110px', padding: '6px 8px', borderRadius: '8px', border: '1px solid rgba(255,255,255,.18)', background: 'rgba(0,0,0,.35)', color: 'inherit' } }, attrs));
     const select = (opts) => { const s = h('select', { style: { maxWidth: '230px', padding: '6px 8px', borderRadius: '8px', border: '1px solid rgba(255,255,255,.18)', background: 'rgba(10,14,26,.95)', color: 'inherit' } }); for (const [v, t] of opts) s.appendChild(h('option', { value: v }, t)); return s; };
 
-    root.appendChild(h('div.of-muted', { style: { margin: '0 0 8px' } }, 'Owner tools. Only visible in Microsoft Edge on this computer. Changes apply to this browser’s save.'));
+    root.appendChild(h('div.of-muted', { style: { margin: '0 0 8px' } }, 'Owner tools, unlocked in this browser. Changes apply to this browser’s save.'));
 
     const rSel = select(RES.map((r) => [r, RES_INFO[r].name]));
     const rAmt = input({ type: 'number', value: '1000000', min: '1' });
@@ -11820,20 +11853,21 @@ const Admin = (() => {
     root.appendChild(section('Time warp',
       row(btn('10 minutes', () => actions.warp(600)), btn('1 hour', () => actions.warp(3600)), btn('4 hours', () => actions.warp(14400)))));
     root.appendChild(section('This browser',
-      row(btn('Hide admin panel here', () => HUD.confirm('Remove the admin key from this browser? You can re-enable it with your setup link.', () => {
+      row(btn('Hide admin panel here', () => HUD.confirm('Lock the admin panel in this browser? You can unlock it again with your admin code.', () => {
         try { localStorage.removeItem(LS_KEY); } catch (e) { /* ignore */ }
-        A.enabled = false; HUD.toast('Admin panel disabled in this browser', 'info'); location.reload();
+        A.enabled = false; HUD.toast('Admin panel locked in this browser', 'info'); if (HUD.refreshTab) HUD.refreshTab('admin');
       }, { title: 'Disable admin?', yes: 'Disable' }), 'danger'))));
   }
 
   A.init = function () {
     HUD.registerTab({
-      id: 'admin', label: 'Admin', order: 120, visible: () => A.enabled,
+      id: 'admin', label: 'Admin', order: 120, visible: () => true,
       icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
       build,
     });
     check().then((ok) => {
       A.enabled = ok;
+      if (HUD.refreshTab) HUD.refreshTab('admin');
       if (ok) {
         Bus.emit('unlock', { kind: 'tab', id: 'admin', name: 'Admin' });
         if (QS.get('tab') === 'admin') setTimeout(() => HUD.openTab('admin'), 100);
